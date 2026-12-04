@@ -32,6 +32,11 @@ from websockets.sync.client import connect
 
 import relay
 
+try:
+    import layout  # where tracks/panes are inside Ableton (screen-reader tree); without it cursors use window fractions
+except Exception:
+    layout = None
+
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
@@ -260,8 +265,23 @@ class App:
         self.last_sent = (None, 0)
         self.ab_cache = (0, None, None)
         self.frame_t = time.time()
+        self.ab_front = False
         self.ab_text = None
+        self.lay = None                  # Ableton layout (layout.read), refreshed by layout_loop
+        self.play_sync = tk.BooleanVar(value=bool(self.cfg.get('play_sync', False)))
         self._ui()
+        if sys.platform == 'darwin':  # give run_mac.command the app icon in Finder (redone each start; git drops it)
+            try:
+                from AppKit import NSImage, NSWorkspace
+                NSWorkspace.sharedWorkspace().setIcon_forFile_options_(
+                    NSImage.alloc().initWithContentsOfFile_(os.path.join(HERE, 'icon.png')),
+                    os.path.join(HERE, 'run_mac.command'), 0)
+            except Exception:
+                pass
+        if layout:
+            self._bg(self.layout_loop)
+            if Quartz and hasattr(layout, 'trusted'):
+                layout.trusted(True)  # macOS asks once: lets us see where tracks are in Ableton
         msg = install_script()
         if msg:
             self.log(msg)
@@ -274,6 +294,10 @@ class App:
     def _ui(self):
         r = self.root
         r.title('Ableton Multiplayer')
+        try:
+            r.iconphoto(True, tk.PhotoImage(file=os.path.join(HERE, 'icon.png')))
+        except tk.TclError:
+            pass
         r.geometry('640x600')
         r.minsize(520, 460)
         r.configure(bg=BG)
@@ -315,6 +339,8 @@ class App:
         self.code_e.pack(side='left', ipady=3, fill='x', expand=True)
         self.code_e.bind('<Return>', lambda e: self.start_join())
         tk.Label(bottom, text=' ', bg=BG).pack(side='left')
+        self.btn(bottom, 'PASTE', self.paste_code).pack(side='left')
+        tk.Label(bottom, text=' ', bg=BG).pack(side='left')
         self.btn(bottom, 'JOIN', self.start_join).pack(side='left')
 
         self.say_lbl = tk.Label(f, text='Share the set you have open, or paste a code and join.', font=(MONO, 11), fg=FG, bg=BG, wraplength=580, justify='left', anchor='w')
@@ -331,6 +357,9 @@ class App:
         self.fix_btn = self.btn(self.sync_row, 'FIX', self.fix_sync)
         self.resend_btn = self.btn(self.sync_row, 'RE-SEND PROJECT', self.resend)
         self.warn_lbl = tk.Label(f, font=(MONO, 9), fg=ACC, bg=BG, wraplength=580, justify='left')
+        tk.Checkbutton(f, text='Play / stop together', variable=self.play_sync, command=self.save_play_sync,
+                       font=(MONO, 9), fg=DIM, bg=BG, activebackground=BG, activeforeground=FG,
+                       selectcolor=BG, highlightthickness=0, bd=0).pack(side='bottom', anchor='w', pady=(8, 0))
 
         self.feed = ttk.Treeview(f, columns=('who', 'what'), show='', height=8)
         self.feed.column('who', width=110, stretch=False)
@@ -383,6 +412,24 @@ class App:
                 self.feed.delete(*kids[500:])
         if key:
             self.feed_rows[(who, key)] = (iid, now)
+
+    def paste_code(self):
+        try:
+            text = self.root.clipboard_get().strip()
+        except tk.TclError:
+            return
+        self.code_e.delete(0, 'end')
+        self.code_e.insert(0, text)
+
+    def drop_play(self, m):
+        """Play/stop stays on each computer unless 'Play / stop together' is ticked."""
+        if not self.cfg.get('play_sync'):  # plain dict: read from network threads, tk vars can't be
+            m['set'].pop('s.play', None)
+            m.get('info', {}).pop('s.play', None)
+
+    def save_play_sync(self):
+        self.cfg['play_sync'] = self.play_sync.get()
+        json.dump(self.cfg, open(CFG, 'w'))
 
     def copy_code(self):
         self.root.clipboard_clear()
@@ -538,7 +585,8 @@ class App:
         if name not in self.cursors:
             self.cursors[name] = {'x': .5, 'y': .5, 'sel': '', 'down': False, 'rdown': False, 'ripple': 0,
                                   'rripple': 0, 'win': None, 'seen': 0, 'press': None, 'drag': False,
-                                  'moved_t': time.time(), 'value': '', 'value_t': 0}
+                                  'moved_t': time.time(), 'value': '', 'value_t': 0, 'shown': False,
+                                  'sx': None, 'sy': None, 'edge': None}
         return self.cursors[name]
 
     def on_remote(self, m):
@@ -564,7 +612,7 @@ class App:
                 c['x'], c['y'] = m['x'], m['y']
             elif abs(m['x'] - c['tx']) + abs(m['y'] - c['ty']) > 0.001:
                 c['moved_t'] = now
-            c['tx'], c['ty'], c['seen'] = m['x'], m['y'], now
+            c['tx'], c['ty'], c['seen'], c['m'] = m['x'], m['y'], now, m
             down = m.get('down', False)
             if down and not c['down']:
                 c['ripple'], c['press'] = now, (m['x'], m['y'])
@@ -589,6 +637,7 @@ class App:
             self.pending_proj = m
             self.check_proj()
         elif t == 'live':
+            self.drop_play(m)
             c = self.cursor(m['name'])
             sel = m['set'].pop('v.sel', None)
             if sel:
@@ -805,6 +854,9 @@ class App:
             self.send({'t': 'live', 'name': self.me, 'full': True, 'ops': [], 'set': walk(m['set'], self.path_out),
                        'info': m.get('info', {}), 'ranges': m.get('ranges', {})})
             return self.log('Sent your whole set state to everyone.')
+        self.drop_play(m)
+        if not (m.get('ops') or m['set']):
+            return
         self.show_changes('You', m)
         self.send({'t': 'live', 'name': self.me, 'ops': m.get('ops', []), 'set': walk(m['set'], self.path_out),
                    'info': m.get('info', {})})
@@ -825,7 +877,7 @@ class App:
     def make_digest(self, vals):
         groups = {}
         for k, v in vals.items():
-            if not k.startswith('v.'):
+            if not k.startswith('v.') and k != 's.play':
                 groups.setdefault(k.split('.')[0], []).append([k, walk(v, self.path_key)])
         dig = {g: hashlib.md5(json.dumps(sorted(items)).encode()).hexdigest()[:12] for g, items in groups.items()}
         names = {g: vals.get(g + '.name', {'s': 'Tempo/transport', 'm': 'Main'}.get(g, g)) for g in groups}
@@ -903,12 +955,87 @@ class App:
         wins = Quartz.CGWindowListCopyWindowInfo(
             Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements, Quartz.kCGNullWindowID)
         normal = [w for w in wins if w.get('kCGWindowLayer') == 0]  # front-to-back; skips our floating cursors
+        pid = None
         if normal and normal[0].get('kCGWindowOwnerName') == 'Live':  # Ableton is the app in front
+            pid = normal[0].get('kCGWindowOwnerPID')
             b = max((w['kCGWindowBounds'] for w in normal if w.get('kCGWindowOwnerName') == 'Live'),
                     key=lambda b: b['Width'] * b['Height'])  # its main window, not a plugin window
             rect = (b['X'], b['Y'], b['X'] + b['Width'], b['Y'] + b['Height'])
-        self.ab_cache = (time.time(), rect, None)
+        self.ab_cache = (time.time(), rect, pid)
         return rect
+
+    def layout_loop(self):
+        """Keep self.lay fresh (~8x a second) while Ableton is in front and we're in a session."""
+        while True:
+            t0 = time.time()
+            try:
+                target = self.ab_cache[1] if WIN else self.ab_cache[2]
+                self.lay = layout.read(target) if self.ws and self.ab_front and target else None
+            except Exception:
+                self.lay = None
+                time.sleep(1)
+            time.sleep(max(0.12, 2 * (time.time() - t0)))
+
+    def to_space(self, px, py, rect):
+        """My pointer -> a place both sets share: track lane + position in it, else a pane + offset, else window %."""
+        m = {'x': (px - rect[0]) / (rect[2] - rect[0]), 'y': (py - rect[1]) / (rect[3] - rect[1])}
+        L = self.lay
+        if not L:
+            return m
+        sc, tl, arr = L['scale'], L['tl'], L['arr']
+        if tl and arr and arr[0] <= px < arr[2] and tl[1] <= py < tl[3]:
+            pinned = py >= L['pinned_top']
+            hits = [ln for ln in L['lanes'] if ln['pinned'] == pinned and ln['top'] <= py < ln['top'] + ln['h']]
+            if hits:
+                ln = max(hits, key=lambda ln: len(ln['p']))  # innermost: a track, not the group around it
+                group = any(o['p'][:len(ln['p'])] == ln['p'] and len(o['p']) > len(ln['p']) for o in L['lanes'])
+                m['lane'] = [ln['p'], ln['o'], ln['lo']]
+                if group:  # group header row: fixed height, so UI units
+                    m['ly'] = (py - ln['top']) / sc
+                else:      # track lanes can be resized differently on each side: use the fraction
+                    m['fy'] = (py - ln['top']) / ln['h']
+                if px < tl[2]:
+                    m['xf'] = (px - tl[0]) / (tl[2] - tl[0])
+                else:      # track header / mixer strip on the right: measured from the right edge
+                    m['xr'] = (arr[2] - px) / sc
+                return m
+        for name, r in L['panes'].items():
+            if name not in ('', 'Application') and r[0] <= px < r[2] and r[1] <= py < r[3]:
+                m.update(pane=name, dx=(px - r[0]) / sc, dy=(py - r[1]) / sc)
+                break
+        return m
+
+    def from_space(self, m, rect):
+        """Friend's place -> my screen. Returns x, y, edge ('up'/'down' when their track is scrolled out of my view)."""
+        L = self.lay
+        if L:
+            sc, tl, arr = L['scale'], L['tl'], L['arr']
+            if 'lane' in m and tl and arr:
+                path, o, lo = tuple(m['lane'][0]), m['lane'][1], m['lane'][2]
+                ln = (next((l for l in L['lanes'] if l['p'] == path and l['o'] == o), None) or
+                      next((l for l in L['lanes'] if l['p'][-1] == path[-1] and l['lo'] == lo), None))
+                if ln:
+                    y = ln['top'] + (m['fy'] * ln['h'] if 'fy' in m else min(m.get('ly', 0) * sc, ln['h'] - 1))
+                    x = tl[0] + m['xf'] * (tl[2] - tl[0]) if 'xf' in m else arr[2] - m.get('xr', 0) * sc
+                    edge = None
+                    if not ln['pinned']:
+                        top, bottom = tl[1] + 14, L['pinned_top'] - 14
+                        if y < top:
+                            y, edge = top, 'up'
+                        elif y > bottom:
+                            y, edge = bottom, 'down'
+                    return x, y, edge
+            r = L['panes'].get(m.get('pane'))
+            if r:
+                return min(r[0] + m['dx'] * sc, r[2] - 2), min(r[1] + m['dy'] * sc, r[3] - 2), None
+        return rect[0] + m['x'] * (rect[2] - rect[0]), rect[1] + m['y'] * (rect[3] - rect[1]), None
+
+    def show_cursor(self, c, on):
+        # Only ever fade via alpha: re-showing a window every frame made macOS pull our app to the front
+        # (and Windows replay its fade-in), which is what made cursors blink and this window jump over Ableton.
+        if c['shown'] != on:
+            c['shown'] = on
+            c['win'].attributes('-alpha', 1.0 if on else 0.0)
 
     def mouse_buttons(self):
         if WIN:
@@ -940,30 +1067,34 @@ class App:
             self.say('Live sync is on.')
 
         rect = self.ableton_rect()
+        self.ab_front = rect is not None
         if self.ws:
             px, py = self.root.winfo_pointerxy()
             msg = {'t': 'cur', 'name': self.me, 'hide': True}
             if rect and rect[0] <= px < rect[2] and rect[1] <= py < rect[3]:
                 down, rdown = self.mouse_buttons()
-                msg = {'t': 'cur', 'name': self.me, 'down': down, 'rdown': rdown,
-                       'x': (px - rect[0]) / (rect[2] - rect[0]), 'y': (py - rect[1]) / (rect[3] - rect[1])}
-            if msg != self.last_sent[0] and now - self.last_sent[1] > 0.03 and self.send(msg, block=False):
+                msg = {'t': 'cur', 'name': self.me, 'down': down, 'rdown': rdown}
+                msg.update(self.to_space(px, py, rect))
+            if ((msg != self.last_sent[0] or now - self.last_sent[1] > 2) and now - self.last_sent[1] > 0.03
+                    and self.send(msg, block=False)):
                 self.last_sent = (msg, now)
 
         ease = 1 - math.exp(-dt * 20)  # glide toward where the friend's mouse is; hides network jitter
         for name, c in list(self.cursors.items()):
             if c['win'] is None:
                 self.make_cursor(c)
-            if not rect or now - c['seen'] > 10 or 'tx' not in c:
-                c['win'].withdraw()
+            if not rect or now - c['seen'] > 10 or 'm' not in c:
+                self.show_cursor(c, False)
                 continue
-            c['x'] += (c['tx'] - c['x']) * ease
-            c['y'] += (c['ty'] - c['y']) * ease
-            sx = rect[0] + c['x'] * (rect[2] - rect[0])
-            sy = rect[1] + c['y'] * (rect[3] - rect[1])
+            tx, ty, c['edge'] = self.from_space(c['m'], rect)
+            if c['sx'] is None or not c['shown']:
+                c['sx'], c['sy'] = tx, ty
+            c['sx'] += (tx - c['sx']) * ease
+            c['sy'] += (ty - c['sy']) * ease
+            sx, sy = c['sx'], c['sy']
             self.draw_cursor(name, c, now, dt, sx, sy)
             c['win'].geometry('+%d+%d' % (sx - TIPX, sy - TIPY))
-            c['win'].deiconify()
+            self.show_cursor(c, True)
         self.root.after(16, self.tick)
 
     # ---------- friend cursor: arrow, click ripple, drag trail + chevrons, lagging label, value bubble, idle ----------
@@ -971,6 +1102,7 @@ class App:
         w = tk.Toplevel(self.root)
         w.overrideredirect(True)
         w.attributes('-topmost', True)
+        w.attributes('-alpha', 0.0)
         cv = tk.Canvas(w, width=CW, height=CH, highlightthickness=0, bg=KEY)
         cv.pack()
         try:
@@ -998,11 +1130,13 @@ class App:
         cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline=BG, tags='chev')
         cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline=BG, tags='chev2')
         cv.create_polygon([v + TIPX for v in ARROW], fill=FG, outline=BG, width=1.2, tags='arrow')
+        cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline=BG, width=1.5, tags='edge')
         c.update(win=w, canvas=cv, color=color, lx=None, ly=None, trail=collections.deque(maxlen=14))
         if WIN:  # clicks go straight through to Ableton
             w.update_idletasks()
             hwnd = user32.GetParent(w.winfo_id())
-            user32.SetWindowLongW(hwnd, -20, user32.GetWindowLongW(hwnd, -20) | 0x80000 | 0x20)
+            # layered | click-through | never activated | no taskbar button
+            user32.SetWindowLongW(hwnd, -20, user32.GetWindowLongW(hwnd, -20) | 0x80000 | 0x20 | 0x08000000 | 0x80)
 
     def draw_cursor(self, name, c, now, dt, sx, sy):
         cv = c['canvas']
@@ -1051,7 +1185,14 @@ class App:
 
         # arrow: squishes while pressed, goes grey when idle
         s = 0.82 if c['down'] else 1.0
-        cv.coords('arrow', *[v * s + (TIPX if i % 2 == 0 else TIPY) for i, v in enumerate(ARROW)])
+        if c['edge']:  # their track is above/below what I can see: a fat arrow on the edge pointing at it
+            d = -1 if c['edge'] == 'up' else 1
+            b = 2 * math.sin(now * 5)
+            cv.coords('edge', TIPX - 10, TIPY - 6 * d + b * d, TIPX + 10, TIPY - 6 * d + b * d, TIPX, TIPY + 8 * d + b * d)
+            cv.coords('arrow', *[0] * len(ARROW))
+        else:
+            cv.coords('edge', 0, 0, 0, 0, 0, 0)
+            cv.coords('arrow', *[v * s + (TIPX if i % 2 == 0 else TIPY) for i, v in enumerate(ARROW)])
         cv.itemconfig('arrow', fill=DIM if idle else (c['color'] if c['down'] else FG))
 
         # name label hangs off a leader line and lags behind on a spring
@@ -1064,7 +1205,8 @@ class App:
         lx = min(max(c['lx'] - ox, 4), CW - 260)
         ly = min(max(c['ly'] - oy, 4), CH - 70)
         cv.coords('lead', TIPX + 7, TIPY + 12, lx, ly + 8)
-        cv.itemconfig('tag', text=name.upper() + ('  · IDLE' if idle else ('  · DRAG' if c['drag'] else '')))
+        where = {'up': '  ↑ ABOVE', 'down': '  ↓ BELOW'}.get(c['edge'], '')
+        cv.itemconfig('tag', text=name.upper() + (where or ('  · IDLE' if idle else ('  · DRAG' if c['drag'] else ''))))
         cv.coords('tag', lx + 5, ly + 2)
         x1, y1, x2, y2 = cv.bbox('tag')
         cv.coords('tagbg', lx, ly, x2 + 5, y2 + 2)

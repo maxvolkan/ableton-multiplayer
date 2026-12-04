@@ -100,4 +100,29 @@ assert open(path, 'rb').read() == b'snare'
 host.make_digest({'t0.c0': [4.0, snare, None], 't0.name': 'Bass', 's.tempo': 128.0})
 joiner.make_digest({'t0.c0': [4.0, path, None], 't0.name': 'Bass', 's.tempo': 128.0})
 assert host.mine[0] == joiner.mine[0], (host.mine, joiner.mine)
+# Cursor mapping: same track, different screens, zoom and scroll -> lands on the same track on the other side.
+def fake_layout(scroll, sc, x0):
+    lanes, top = [], 150 - scroll
+    for p in [('Drums',), ('Drums', 'Kick'), ('Drums', 'Snare'), ('Bass',), ('Lead',)]:
+        h = 40 * sc if len(p) == 2 or p == ('Bass',) or p == ('Lead',) else 120 * sc
+        lanes.append({'p': p, 'o': 0, 'lo': 0, 'top': top, 'h': h, 'pinned': False})
+        top += 20 * sc if len(p) == 1 and p == ('Drums',) else h
+    lanes.append({'p': ('Main',), 'o': 0, 'lo': 0, 'top': 700, 'h': 60 * sc, 'pinned': True})
+    return {'scale': sc, 'tl': (x0, 150, x0 + 900 * sc, 760), 'arr': (x0, 110, x0 + 1100 * sc, 760),
+            'lanes': lanes, 'pinned_top': 700, 'panes': {'Browser': (0, 80, x0 - 10, 760)}}
+
+
+a, b = app.App.__new__(app.App), app.App.__new__(app.App)
+a.lay, b.lay = fake_layout(0, 1.0, 400), fake_layout(300, 1.5, 300)
+snare_a = a.lay['lanes'][2]
+m = a.to_space(400 + 450, snare_a['top'] + 10, (0, 0, 1920, 1080))
+assert m['lane'][0] == ('Drums', 'Snare') and abs(m['xf'] - 0.5) < 1e-9, m
+x, y, edge = b.from_space(json.loads(json.dumps(m)), (0, 0, 2560, 1440))  # through JSON like the real thing
+snare_b = b.lay['lanes'][2]
+assert edge == 'up' and abs(x - (300 + 450 * 1.5)) < 1e-6, (x, y, edge)  # B scrolled past it -> arrow at the top
+b.lay = fake_layout(0, 1.5, 300)
+x, y, edge = b.from_space(json.loads(json.dumps(m)), (0, 0, 2560, 1440))
+assert edge is None and abs(y - (b.lay['lanes'][2]['top'] + 10 * 1.5)) < 1e-6, (x, y)
+m = a.to_space(100, 300, (0, 0, 1920, 1080))  # in the browser: offset in UI units
+assert m['pane'] == 'Browser' and b.from_space(m, (0, 0, 2560, 1440))[:2] == (150, 80 + 220 * 1.5)
 print('ok')

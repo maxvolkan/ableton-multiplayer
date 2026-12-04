@@ -1,0 +1,188 @@
+# Where things are inside Ableton's window, read from its screen-reader (accessibility) tree.
+# read(hwnd_or_pid) -> {'win': rect, 'scale': px per Ableton UI unit, 'arr': rect, 'tl': rect,
+#                       'lanes': [{'p': path, 'o': n, 'lo': n, 'top': y, 'h': h, 'pinned': bool}]} or None
+# Rects are (left, top, right, bottom) in screen pixels (points on Mac). Lanes include tracks scrolled out of view.
+import sys
+
+BASE_CONTROL_H = 19.0  # Ableton's control bar height at 100% zoom; ratio gives the UI scale
+
+
+def _finish(win, panes, arr, tl, items):
+    """items: [(path, top, h, depth)] in track order. panes: {name: rect} of the window's main areas."""
+    if not win:
+        return None
+    lanes, full, leaf = [], {}, {}
+    # Returns + Main are pinned to the bottom, so their tops jump back up after the last (scrolled) track.
+    top_level = [i for i, it in enumerate(items) if it[3] == 0]
+    pinned_from = len(items)
+    for a, b in zip(top_level, top_level[1:]):
+        if items[b][1] < items[a][1]:
+            pinned_from = b
+    for i, (path, top, h, _) in enumerate(items):
+        o = full.get(path, 0)
+        lo = leaf.get(path[-1], 0)
+        full[path], leaf[path[-1]] = o + 1, lo + 1
+        lanes.append({'p': path, 'o': o, 'lo': lo, 'top': top, 'h': h, 'pinned': i >= pinned_from})
+    pinned_top = min([ln['top'] for ln in lanes if ln['pinned']] or [tl[3] if tl else 0])
+    control = panes.get('Control')
+    return {'win': win, 'scale': (control[3] - control[1]) / BASE_CONTROL_H if control else 1.0,
+            'arr': arr, 'tl': tl, 'lanes': lanes, 'pinned_top': pinned_top, 'panes': panes}
+
+
+if sys.platform == 'win32':
+    import comtypes
+    import comtypes.client
+
+    _uia = None
+
+    def _init():
+        global _uia, UIA
+        comtypes.CoInitialize()
+        comtypes.client.GetModule('UIAutomationCore.dll')
+        from comtypes.gen import UIAutomationClient as UIA
+        _uia = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
+
+    def _cache(el, scope):
+        """Fetch el plus its children/subtree (name, rect, type) from Ableton in ONE round trip."""
+        cr = _uia.CreateCacheRequest()
+        for prop in (UIA.UIA_NamePropertyId, UIA.UIA_BoundingRectanglePropertyId, UIA.UIA_ControlTypePropertyId):
+            cr.AddProperty(prop)
+        cr.TreeScope = scope
+        cr.TreeFilter = _uia.ControlViewCondition
+        return el.BuildUpdatedCache(cr)
+
+    def _kids(el):
+        arr = el.GetCachedChildren()
+        return [arr.GetElement(i) for i in range(arr.Length)] if arr else []
+
+    def _rect(el):
+        r = el.CachedBoundingRectangle
+        return (r.left, r.top, r.right, r.bottom)
+
+    def read(hwnd):
+        if _uia is None:
+            _init()
+        CHILDREN, SUBTREE = 3, 7  # TreeScope_Element|Children, TreeScope_Subtree
+        root = _cache(_uia.ElementFromHandle(hwnd), CHILDREN)
+        arr = tl = None
+        items, panes = [], {}
+        for el in _kids(root):
+            name = el.CachedName
+            panes[name] = _rect(el)
+            if name == 'Arrangement':
+                arr = _rect(el)
+                for sub in _kids(_cache(el, CHILDREN)):
+                    sname = sub.CachedName
+                    if sname.startswith('Timeline'):
+                        tl = _rect(sub)
+                    elif sname == 'Track Headers':
+                        def walk(node, path, depth):
+                            for it in _kids(node):
+                                if it.CachedControlType == UIA.UIA_TreeItemControlTypeId:
+                                    r = _rect(it)
+                                    p = path + (it.CachedName,)
+                                    items.append((p, r[1], r[3] - r[1], depth))
+                                    walk(it, p, depth + 1)
+                        walk(_cache(sub, SUBTREE), (), 0)
+        return _finish(_rect(root), panes, arr, tl, items)
+
+elif sys.platform == 'darwin':
+    # ponytail: written against Live 12's Windows tree; the Mac (VoiceOver) tree is assumed to use the same names.
+    # Needs Accessibility permission for whatever launched Python (Terminal). Anything missing -> None -> fallback.
+    from ApplicationServices import (AXIsProcessTrustedWithOptions, AXUIElementCopyAttributeValue,
+                                     AXUIElementCreateApplication, AXValueGetValue, kAXValueCGPointType,
+                                     kAXValueCGSizeType)
+
+    def trusted(prompt=False):
+        return AXIsProcessTrustedWithOptions({'AXTrustedCheckOptionPrompt': prompt})
+
+    def _attr(el, name):
+        err, val = AXUIElementCopyAttributeValue(el, name, None)
+        return None if err else val
+
+    def _name(el):
+        return _attr(el, 'AXTitle') or _attr(el, 'AXDescription') or ''
+
+    def _rect(el):
+        pos, size = _attr(el, 'AXPosition'), _attr(el, 'AXSize')
+        if pos is None or size is None:
+            return None
+        _, pt = AXValueGetValue(pos, kAXValueCGPointType, None)
+        _, sz = AXValueGetValue(size, kAXValueCGSizeType, None)
+        return (pt.x, pt.y, pt.x + sz.width, pt.y + sz.height)
+
+    def _kids(el):
+        return _attr(el, 'AXChildren') or []
+
+    def _find(el, want, depth=0):
+        """First descendant (breadth-ish, shallow) whose name matches want(name)."""
+        if depth > 6:
+            return None
+        for c in _kids(el):
+            if want(_name(c)):
+                return c
+        for c in _kids(el):
+            hit = _find(c, want, depth + 1)
+            if hit is not None:
+                return hit
+        return None
+
+    def read(pid):
+        if not trusted():
+            return None
+        app = AXUIElementCreateApplication(pid)
+        win = _attr(app, 'AXMainWindow') or _attr(app, 'AXFocusedWindow')
+        if win is None:
+            return None
+        panes = {}
+        for name in ('Control', 'Browser', 'Arrangement', 'Session', 'Device Detail', 'Clip Detail', 'Status'):
+            el = _find(win, lambda n: n == name)
+            if el is not None and _rect(el):
+                panes[name] = _rect(el)
+        arr = _find(win, lambda n: n == 'Arrangement')
+        tl = heads = None
+        if arr is not None:
+            tl = _find(arr, lambda n: n.startswith('Timeline'))
+            heads = _find(arr, lambda n: n == 'Track Headers')
+        items = []
+        if heads is not None:
+            hr = _rect(heads)
+            width = (hr[2] - hr[0]) if hr else 0
+
+            def walk(node, path, depth):
+                for c in _kids(node):
+                    r, n = _rect(c), _name(c)
+                    if n and r and r[3] - r[1] > 8 and r[2] - r[0] > 0.6 * width:  # a track row, not a button
+                        p = path + (n,)
+                        items.append((p, r[1], r[3] - r[1], depth))
+                        walk(c, p, depth + 1)
+                    elif depth < 3:
+                        walk(c, path, depth)  # wrapper element (outline, row container): look inside
+            walk(heads, (), 0)
+        return _finish(_rect(win), panes, arr and _rect(arr), tl and _rect(tl), items)
+
+else:
+    def read(_):
+        return None
+
+
+if __name__ == '__main__':  # quick look: python layout.py
+    import json
+    if sys.platform == 'win32':
+        import app
+        hwnd, _ = app.ableton_window()
+        L = read(hwnd)
+    else:
+        import Quartz
+        wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
+        pid = next(w['kCGWindowOwnerPID'] for w in wins if w.get('kCGWindowOwnerName') == 'Live')
+        if not trusted(True):
+            print('Allow Terminal in System Settings > Privacy & Security > Accessibility, then run again.')
+        L = read(pid)
+    if L:
+        lanes = L.pop('lanes')
+        print(json.dumps(L, default=str, indent=1))
+        for ln in lanes:
+            print('  ' * (len(ln['p']) - 1), ln['p'][-1], int(ln['top']), int(ln['h']), 'PINNED' if ln['pinned'] else '')
+    else:
+        print('No layout (is Ableton open, in front, and allowed?)')

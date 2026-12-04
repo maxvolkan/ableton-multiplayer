@@ -1,3 +1,5 @@
 websockets>=13
 certifi
 pyobjc-framework-Quartz; sys_platform == "darwin"
+pyobjc-framework-ApplicationServices; sys_platform == "darwin"
+comtypes; sys_platform == "win32"
