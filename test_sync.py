@@ -27,7 +27,7 @@ lib = os.path.join(tmp, 'Samples & Sounds')
 os.makedirs(os.path.join(proj, 'Samples'))
 os.makedirs(lib)
 kick = os.path.join(lib, 'kick.wav')
-open(kick, 'wb').write(os.urandom(app.CHUNK * 2 + 5))
+open(kick, 'wb').write(os.urandom(app.CHUNK * 6 + 5))
 snare = os.path.join(tmp, 'snare.wav')
 open(snare, 'wb').write(b'snare')
 xml_kick = kick.replace('\\', '/').replace('&', '&amp;')
@@ -49,6 +49,18 @@ host.als, host.projdir, host.role, host.ready = os.path.join(proj, 'Song.als'), 
 host.lock_start()
 host._bg(host.host_thread)
 time.sleep(0.5)
+# Drop the joiner's connection once, mid-file: the transfer must resume and still produce identical files.
+real_chunk, seen = joiner.receive_chunk, []
+
+
+def flaky_chunk(m, now):
+    real_chunk(m, now)
+    seen.append(m['i'])
+    if len(seen) == 3:
+        joiner.ws.socket.shutdown(socket.SHUT_RDWR)  # abrupt, like wifi dropping
+
+
+joiner.receive_chunk = flaky_chunk
 joiner.code_e.insert(0, 'ws://127.0.0.1:%d/s' % app.RELAY_PORT)
 joiner.start_join()
 
@@ -63,6 +75,9 @@ def wait(cond, what):
 
 
 wait(lambda: opened, 'project open')
+time.sleep(1)
+root.update()
+assert len(opened) == 1, opened
 got_kick = os.path.join(joiner.projdir, 'Samples', 'Imported', 'kick.wav')
 assert open(got_kick, 'rb').read() == open(kick, 'rb').read()
 als_text = gzip.open(opened[0]).read().decode()

@@ -22,13 +22,15 @@ def ease(p):  # ease-in-out cubic
     return 4 * p ** 3 if p < .5 else 1 - (-2 * p + 2) ** 3 / 2
 
 
-with open_ws(url, max_size=None) as ws:
+with open_ws(url, max_size=None, ping_timeout=None) as ws:
     def send(**m):
         with lock:
             ws.send(json.dumps(m))
 
     def listen():
         for raw in ws:
+            if isinstance(raw, bytes):  # file chunks: not interesting to a fake friend
+                continue
             m = json.loads(raw)
             if m['t'] == 'live':
                 state.update(m['set'])

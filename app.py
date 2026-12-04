@@ -36,7 +36,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 3  # must match VERSION in the Remote Script
-CHUNK = 256 * 1024
+CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
 CFG = os.path.join(APPDIR, 'settings.json')
@@ -243,6 +243,12 @@ class App:
         self.wait_reload = None
         self.got_project = False
         self.recv_total = self.recv_done = 0
+        self.recv_t0 = self.recv_shown = 0
+        self.chunks = {}                 # joiner: rel -> chunk indexes received so far
+        self.done_files = set()          # joiner: files fully received
+        self.pending_proj = None         # joiner: 'open the project' message, waiting for the last file
+        self.peer_files = set()          # host: files the friend already has (they tell us)
+        self.again = False               # host: friend reconnected mid-transfer, do another pass for the gaps
         self.tunnel = None
         self.mine = self.theirs = None   # (digest, names) of each side's set
         self.theirs_t = 0
@@ -477,12 +483,17 @@ class App:
         self._bg(self.ws_loop, url)
 
     # ---------- relay ----------
-    def send(self, msg, block=True):
+    def send(self, msg, block=True, data=None):
+        if data is None:
+            payload = json.dumps(msg)
+        else:  # file chunk: raw bytes after a small json header (base64 would add a third)
+            head = json.dumps(msg).encode()
+            payload = len(head).to_bytes(4, 'big') + head + data
         if not self.wslock.acquire(blocking=block):
             return False
         try:
             if self.ws:
-                self.ws.send(json.dumps(msg))
+                self.ws.send(payload)
                 return True
         except Exception:
             pass
@@ -491,7 +502,8 @@ class App:
         return False
 
     def hello(self, kind):
-        self.send({'t': kind, 'role': self.role, 'name': self.me, 'have': self.got_project or self.role == 'host'})
+        self.send({'t': kind, 'role': self.role, 'name': self.me, 'have': self.got_project or self.role == 'host',
+                   'files': sorted(self.done_files)})
         if self.missing['You']:
             self.send({'t': 'missing', 'list': self.missing['You']})
 
@@ -499,14 +511,20 @@ class App:
         fails = 0
         while True:
             try:
-                with open_ws(url, max_size=None, open_timeout=30) as ws:
+                with open_ws(url, max_size=None, open_timeout=30, ping_timeout=None) as ws:
                     self.ws, fails = ws, 0
                     if self.role == 'join' and not self.got_project:
                         self.say('Connected. Waiting for the host...')
                     self.hello('hello')
                     for raw in ws:
                         try:
-                            self.on_remote(json.loads(raw))
+                            if isinstance(raw, bytes):
+                                n = int.from_bytes(raw[:4], 'big')
+                                m = json.loads(raw[4:4 + n])
+                                m['data'] = raw[4 + n:]
+                            else:
+                                m = json.loads(raw)
+                            self.on_remote(m)
                         except Exception as e:
                             self.log('Skipped a message: %s' % e)
             except Exception as e:
@@ -535,6 +553,7 @@ class App:
             if self.role == 'host':
                 self.say('%s joined. Send the code to anyone else who wants in.' % m['name'])
                 if m['role'] == 'join' and not m['have']:
+                    self.peer_files = set(m.get('files', []))
                     self._bg(self.send_project)
         elif t == 'cur':
             c = self.cursor(m['name'])
@@ -559,26 +578,16 @@ class App:
             c['rdown'] = m.get('rdown', False)
         elif t == 'begin':
             self.projdir = os.path.join(APPDIR, 'Sessions', safe_rel(m['name']))
-            self.recv_total, self.recv_done = m['total'], 0
+            self.recv_total, self.recv_done, self.recv_t0 = m['total'], 0, now
             self.say('Downloading the project from %s (%d MB)...' % (m['from'], m['total'] // 1_000_000))
             self.ui(self.prog.pack, fill='x', pady=6, after=self.say_lbl)
         elif t == 'file':
-            path = os.path.join(self.projdir, safe_rel(m['rel']))
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            data = base64.b64decode(m['data'])
-            try:
-                with open(path, 'wb' if m['i'] == 0 else 'ab') as fh:
-                    fh.write(data)
-            except PermissionError:
-                return self.log('Could not update %s (Ableton is using it).' % m['rel'])
-            self.recv_done += len(data)
-            if self.recv_total:
-                self.ui(self.prog.config, value=100 * self.recv_done / self.recv_total)
-            if m['i'] == m['n'] - 1:
-                self.shared.add(m['rel'])
-                self.rels[os.path.normpath(path)] = m['rel']
+            self.receive_chunk(m, now)
+        elif t == 'got' and self.role == 'host':
+            self.peer_files.add(m['rel'])
         elif t == 'proj':
-            self.open_project(m)
+            self.pending_proj = m
+            self.check_proj()
         elif t == 'live':
             c = self.cursor(m['name'])
             sel = m['set'].pop('v.sel', None)
@@ -601,6 +610,43 @@ class App:
         elif t == 'missing':
             self.missing['Friend'] = m['list']
             self.ui(self.show_warn)
+
+    def receive_chunk(self, m, now):
+        rel = m['rel']
+        path = os.path.join(self.projdir, safe_rel(rel))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = m['data'] if isinstance(m['data'], bytes) else base64.b64decode(m['data'])
+        if m['i'] == 0:
+            self.chunks[rel] = set()
+        got = self.chunks.setdefault(rel, set())
+        try:
+            with open(path, 'r+b' if os.path.exists(path) and m['i'] else 'wb') as fh:
+                fh.seek(m['i'] * CHUNK)  # at its own offset, so a gap from a dropped connection can't shift data
+                fh.write(data)
+        except PermissionError:
+            return self.log('Could not update %s (Ableton is using it).' % rel)
+        got.add(m['i'])
+        self.recv_done += len(data)
+        if self.recv_total and now - self.recv_shown > 0.5:
+            self.recv_shown = now
+            mb, total = self.recv_done / 1e6, self.recv_total / 1e6
+            rate = mb / max(now - self.recv_t0, 0.1)
+            left = (total - mb) / rate if rate else 0
+            self.ui(self.prog.config, value=100 * self.recv_done / self.recv_total)
+            self.ui(self.say_lbl.config, text='Downloading the project: %d / %d MB  ·  %.1f MB/s  ·  about %s left'
+                    % (mb, total, rate, '%d min' % (left // 60 + 1) if left > 60 else '%d s' % left))
+        if len(got) == m['n']:
+            self.done_files.add(rel)
+            self.shared.add(rel)
+            self.rels[os.path.normpath(path)] = rel
+            self.send({'t': 'got', 'rel': rel})
+            self.check_proj()
+
+    def check_proj(self):
+        p = self.pending_proj
+        if p and not self.got_project and all(r in self.done_files for r in p.get('files', [])):
+            self.pending_proj = None
+            self.open_project(p)
 
     def show_changes(self, who, m):
         for op in m.get('ops', []):
@@ -635,41 +681,51 @@ class App:
         n = max(1, -(-size // CHUNK))
         with open(path, 'rb') as fh:
             for i in range(n):
-                self.send({'t': 'file', 'rel': rel, 'i': i, 'n': n, 'data': base64.b64encode(fh.read(CHUNK)).decode()})
+                self.send({'t': 'file', 'rel': rel, 'i': i, 'n': n}, data=fh.read(CHUNK))
                 if progress:
                     progress(min(CHUNK, size - i * CHUNK))
         self.shared.add(rel)
 
     def send_project(self):
         if not self.sending.acquire(blocking=False):
+            self.again = True  # friend came back mid-transfer: fill in what they missed when this pass ends
             return
         try:
-            # Only what the set actually uses (wherever it lives on disk), so no "Collect All and Save" needed.
-            xml = gzip.open(self.als).read().decode('utf-8', 'replace')
-            files, remap = {}, {}
-            for raw in set(re.findall(r'<Path Value="([^"]*)"', xml)):
-                p = html.unescape(raw)
-                if p and os.path.isfile(p):
-                    files[os.path.normpath(p)] = remap[raw] = self.rel_for(p)
-            files[self.als] = os.path.basename(self.als)
-            total = sum(os.path.getsize(f) for f in files)
-            self.send({'t': 'begin', 'name': os.path.basename(self.projdir), 'total': total, 'from': self.me})
-            self.say('Sending the project (%d files, %d MB)...' % (len(files), total // 1_000_000))
-            self.ui(self.prog.pack, fill='x', pady=6, after=self.say_lbl)
-            done = [0]
-
-            def progress(n):
-                done[0] += n
-                self.ui(self.prog.config, value=100 * done[0] / max(total, 1))
-            for path, rel in sorted(files.items(), key=lambda kv: kv[0] == self.als):  # the set itself goes last
-                self.send_file(path, rel, progress)
-            self.send({'t': 'proj', 'als': os.path.basename(self.als), 'map': remap})
-            self.say('Project sent. Your friend is opening it.')
-            self.ui(self.prog.pack_forget)
+            while True:
+                self.again = False
+                self._send_project()
+                if not self.again:
+                    break
         except Exception as e:
             self.say('Sending the project failed: %s' % e)
         finally:
             self.sending.release()
+
+    def _send_project(self):
+        # Only what the set actually uses (wherever it lives on disk), so no "Collect All and Save" needed.
+        xml = gzip.open(self.als).read().decode('utf-8', 'replace')
+        files, remap = {}, {}
+        for raw in set(re.findall(r'<Path Value="([^"]*)"', xml)):
+            p = html.unescape(raw)
+            if p and os.path.isfile(p):
+                files[os.path.normpath(p)] = remap[raw] = self.rel_for(p)
+        files[self.als] = os.path.basename(self.als)
+        todo = {p: r for p, r in files.items() if r not in self.peer_files}
+        total = sum(os.path.getsize(f) for f in todo)
+        self.send({'t': 'begin', 'name': os.path.basename(self.projdir), 'total': total, 'from': self.me})
+        self.say('Sending the project (%d files, %d MB)...' % (len(todo), total // 1_000_000))
+        self.ui(self.prog.pack, fill='x', pady=6, after=self.say_lbl)
+        done = [0]
+
+        def progress(n):
+            done[0] += n
+            self.ui(self.prog.config, value=100 * done[0] / max(total, 1))
+        for path, rel in sorted(todo.items(), key=lambda kv: kv[0] == self.als):  # the set itself goes last
+            if rel not in self.peer_files:
+                self.send_file(path, rel, progress)
+        self.send({'t': 'proj', 'als': os.path.basename(self.als), 'map': remap, 'files': sorted(files.values())})
+        self.say('Project sent. Your friend opens it as soon as the last file lands.')
+        self.ui(self.prog.pack_forget)
 
     def open_project(self, m):
         als = os.path.join(self.projdir, safe_rel(m['als']))
