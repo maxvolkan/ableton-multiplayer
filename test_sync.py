@@ -21,7 +21,8 @@ for bad in ('../x', 'a/../../x', 'C:/x', '/etc/passwd', '\\\\srv\\x'):
 
 tmp = tempfile.mkdtemp()
 app.LIBS = []  # don't install into the real Ableton library
-app.PORT = 39299  # the real app may be running and holding the normal port
+app.PORT = 39299  # the real app may be running and holding the normal ports:
+app.RELAY_PORT = 39297  # never talk to its relay
 proj = os.path.join(tmp, 'host', 'Song Project')
 lib = os.path.join(tmp, 'Samples & Sounds')
 os.makedirs(os.path.join(proj, 'Samples'))
@@ -95,6 +96,20 @@ path = msg['set']['t0.c0'][1]
 assert msg['set']['s.tempo'] == 128.0
 assert path == os.path.join(joiner.projdir, 'Samples', 'Imported', 'snare.wav'), path
 assert open(path, 'rb').read() == b'snare'
+
+# Reverse: the joiner (Mac) drops a sample from its own library onto a track; the host must get file + valid path.
+c, d = socket.socketpair()
+host.local = c
+d.settimeout(10)
+clap = os.path.join(tmp, 'mac lib', 'clap.wav')
+os.makedirs(os.path.dirname(clap))
+open(clap, 'wb').write(os.urandom(app.CHUNK + 7))
+joiner.from_ableton({'ops': [], 'set': {'t1.arr': [[8.0, 4.0, clap, None]]}, 'info': {}})
+msg = json.loads(d.makefile('rb').readline())
+hpath = msg['set']['t1.arr'][0][2]
+assert os.path.isfile(hpath) and open(hpath, 'rb').read() == open(clap, 'rb').read(), hpath
+# ...and when that comes back (host echo / FIX), the joiner maps it to its own original file.
+assert joiner.path_in(host.path_out(hpath)) == os.path.normpath(clap), joiner.path_in(host.path_out(hpath))
 
 # Same set on both sides (different local sample paths) must hash the same.
 host.make_digest({'t0.c0': [4.0, snare, None], 't0.name': 'Bass', 's.tempo': 128.0})

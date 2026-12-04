@@ -2,15 +2,23 @@
 # read(hwnd_or_pid) -> {'win': rect, 'scale': px per Ableton UI unit, 'arr': rect, 'tl': rect,
 #                       'lanes': [{'p': path, 'o': n, 'lo': n, 'top': y, 'h': h, 'pinned': bool}]} or None
 # Rects are (left, top, right, bottom) in screen pixels (points on Mac). Lanes include tracks scrolled out of view.
+import re
 import sys
 
 BASE_CONTROL_H = 19.0  # Ableton's control bar height at 100% zoom; ratio gives the UI scale
 
 
-def _finish(win, panes, arr, tl, items):
+def norm(name):
+    """Same track name on Windows and Mac: the Mac doubles the return letter ('A-A-Reverb')."""
+    return re.sub(r'^([A-L])-(?=-)', '', name)
+
+
+def _finish(win, panes, arr, tl, items, heads=None):
     """items: [(path, top, h, depth)] in track order. panes: {name: rect} of the window's main areas."""
     if not win:
         return None
+    if tl is None and arr and heads:  # Mac has no 'Timeline' element: the lanes sit left of the track headers
+        tl = (arr[0], heads[1], heads[0], heads[3])
     lanes, full, leaf = [], {}, {}
     # Returns + Main are pinned to the bottom, so their tops jump back up after the last (scrolled) track.
     top_level = [i for i, it in enumerate(items) if it[3] == 0]
@@ -152,6 +160,8 @@ elif sys.platform == 'darwin':
             def walk(node, path, depth):
                 for c in _kids(node):
                     r, n = _rect(c), _name(c)
+                    if n.endswith('Title Bar'):
+                        continue
                     if n and r and r[3] - r[1] > 8 and r[2] - r[0] > 0.6 * width:  # a track row, not a button
                         p = path + (n,)
                         items.append((p, r[1], r[3] - r[1], depth))
@@ -159,7 +169,8 @@ elif sys.platform == 'darwin':
                     elif depth < 3:
                         walk(c, path, depth)  # wrapper element (outline, row container): look inside
             walk(heads, (), 0)
-        return _finish(_rect(win), panes, arr and _rect(arr), tl and _rect(tl), items)
+        return _finish(_rect(win), panes, arr and _rect(arr), tl and _rect(tl), items,
+                       heads and _rect(heads))
 
 else:
     def read(_):

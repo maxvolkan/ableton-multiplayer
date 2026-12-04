@@ -126,6 +126,8 @@ def find_open_set(name):
             pass
     for p in cands:
         p = os.path.normpath(p)
+        if not os.path.isfile(p) and '&&' in p:  # Live's log doubles '&' ("Samples && Sounds")
+            p = p.replace('&&', '&')
         if '/Templates/' in p.replace('\\', '/') or 'Defaults' in p or not os.path.isfile(p):
             if name is None:
                 return None
@@ -624,6 +626,8 @@ class App:
             if m.get('rdown') and not c['rdown']:
                 c['rripple'] = now
             c['rdown'] = m.get('rdown', False)
+        elif t in ('begin', 'proj') and self.role != 'join':
+            return
         elif t == 'begin':
             self.projdir = os.path.join(APPDIR, 'Sessions', safe_rel(m['name']))
             self.recv_total, self.recv_done, self.recv_t0 = m['total'], 0, now
@@ -682,7 +686,7 @@ class App:
             rate = mb / max(now - self.recv_t0, 0.1)
             left = (total - mb) / rate if rate else 0
             self.ui(self.prog.config, value=100 * self.recv_done / self.recv_total)
-            self.ui(self.say_lbl.config, text='Downloading the project: %d / %d MB  ·  %.1f MB/s  ·  about %s left'
+            self.ui(self.say_lbl.config, text='Downloading the project: %d / %d MB   %.1f MB/s   about %s left'
                     % (mb, total, rate, '%d min' % (left // 60 + 1) if left > 60 else '%d s' % left))
         if len(got) == m['n']:
             self.done_files.add(rel)
@@ -805,7 +809,13 @@ class App:
         return '@proj/' + self.rel_for(s) if os.path.isabs(s) and os.path.isfile(s) else s
 
     def path_in(self, s):
-        return os.path.join(self.projdir, safe_rel(s[6:])) if s.startswith('@proj/') else s
+        if not s.startswith('@proj/'):
+            return s
+        rel = s[6:]
+        for local, r in self.rels.items():  # a sample I sent them: use my original, wherever it lives
+            if r == rel and os.path.isfile(local):
+                return local
+        return os.path.join(self.projdir, safe_rel(rel))
 
     # ---------- Ableton side ----------
     def local_server(self):
@@ -925,7 +935,8 @@ class App:
             lines.append("Missing on your friend's computer: " + ', '.join(self.missing['Friend']))
         self.warn_lbl.config(text='\n'.join(lines))
         if lines:
-            self.warn_lbl.pack(anchor='w', pady=(8, 0), after=self.sync_row)
+            self.warn_lbl.pack(anchor='w', pady=(8, 0),
+                               after=self.sync_row if self.sync_row.winfo_manager() else self.say_lbl)
         else:
             self.warn_lbl.pack_forget()
 
@@ -1011,9 +1022,8 @@ class App:
         if L:
             sc, tl, arr = L['scale'], L['tl'], L['arr']
             if 'lane' in m and tl and arr:
-                path, o, lo = tuple(m['lane'][0]), m['lane'][1], m['lane'][2]
-                ln = (next((l for l in L['lanes'] if l['p'] == path and l['o'] == o), None) or
-                      next((l for l in L['lanes'] if l['p'][-1] == path[-1] and l['lo'] == lo), None))
+                name, lo = layout.norm(m['lane'][0][-1]), m['lane'][2]
+                ln = next((l for l in L['lanes'] if layout.norm(l['p'][-1]) == name and l['lo'] == lo), None)
                 if ln:
                     y = ln['top'] + (m['fy'] * ln['h'] if 'fy' in m else min(m.get('ly', 0) * sc, ln['h'] - 1))
                     x = tl[0] + m['xf'] * (tl[2] - tl[0]) if 'xf' in m else arr[2] - m.get('xr', 0) * sc
@@ -1047,8 +1057,18 @@ class App:
         return False, False
 
     def tick(self):
+        try:
+            self.frame()
+        except Exception as e:
+            self.log('Display hiccup: %r' % e)
+        self.root.after(16, self.tick)
+
+    def frame(self):
         while not self.q.empty():
-            self.q.get()()
+            try:
+                self.q.get()()
+            except Exception as e:
+                print('ui job failed:', repr(e))
         now = time.time()
         dt, self.frame_t = min(now - self.frame_t, 0.1), now
         if self.local is None:
@@ -1058,7 +1078,7 @@ class App:
             ab = ('○ Restart Ableton to finish updating.', ACC)
         else:
             peer = self.peer if self.peer and now - self.peer_t < 15 else None
-            ab = ('● Ableton connected' + ('  ·  with ' + peer if peer else ''), FG)
+            ab = ('● Ableton connected' + ('  with ' + peer if peer else ''), FG)
         if ab != self.ab_text:
             self.ab_text = ab
             self.ab_lbl.config(text=ab[0], fg=ab[1])
@@ -1095,7 +1115,6 @@ class App:
             self.draw_cursor(name, c, now, dt, sx, sy)
             c['win'].geometry('+%d+%d' % (sx - TIPX, sy - TIPY))
             self.show_cursor(c, True)
-        self.root.after(16, self.tick)
 
     # ---------- friend cursor: arrow, click ripple, drag trail + chevrons, lagging label, value bubble, idle ----------
     def make_cursor(self, c):
@@ -1206,7 +1225,7 @@ class App:
         ly = min(max(c['ly'] - oy, 4), CH - 70)
         cv.coords('lead', TIPX + 7, TIPY + 12, lx, ly + 8)
         where = {'up': '  ↑ ABOVE', 'down': '  ↓ BELOW'}.get(c['edge'], '')
-        cv.itemconfig('tag', text=name.upper() + (where or ('  · IDLE' if idle else ('  · DRAG' if c['drag'] else ''))))
+        cv.itemconfig('tag', text=name.upper() + (where or ('  IDLE' if idle else ('  DRAG' if c['drag'] else ''))))
         cv.coords('tag', lx + 5, ly + 2)
         x1, y1, x2, y2 = cv.bbox('tag')
         cv.coords('tagbg', lx, ly, x2 + 5, y2 + 2)
