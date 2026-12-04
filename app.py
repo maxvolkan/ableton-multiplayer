@@ -981,7 +981,10 @@ class App:
             t0 = time.time()
             try:
                 target = self.ab_cache[1] if WIN else self.ab_cache[2]
-                self.lay = layout.read(target) if self.ws and self.ab_front and target else None
+                lay = layout.read(target) if self.ws and self.ab_front and target else None
+                if lay:
+                    lay['t'] = time.time()
+                self.lay = lay
             except Exception:
                 self.lay = None
                 time.sleep(1)
@@ -994,7 +997,8 @@ class App:
         if not L:
             return m
         sc, tl, arr = L['scale'], L['tl'], L['arr']
-        if tl and arr and arr[0] <= px < arr[2] and tl[1] <= py < tl[3]:
+        fresh = time.time() - L.get('t', 0) < 0.6
+        if fresh and tl and arr and arr[0] <= px < arr[2] and tl[1] <= py < tl[3]:
             pinned = py >= L['pinned_top']
             hits = [ln for ln in L['lanes'] if ln['pinned'] == pinned and ln['top'] <= py < ln['top'] + ln['h']]
             if hits:
@@ -1022,8 +1026,16 @@ class App:
         if L:
             sc, tl, arr = L['scale'], L['tl'], L['arr']
             if 'lane' in m and tl and arr:
-                name, lo = layout.norm(m['lane'][0][-1]), m['lane'][2]
-                ln = next((l for l in L['lanes'] if layout.norm(l['p'][-1]) == name and l['lo'] == lo), None)
+                ln = None
+                for i, part in enumerate(reversed(m['lane'][0])):
+                    name, lo = layout.norm(part), (m['lane'][2] if i == 0 else 0)
+                    ln = next((l for l in L['lanes'] if layout.norm(l['p'][-1]) == name and l['lo'] == lo
+                               and l['h'] > 4), None)
+                    if ln:
+                        if i:  # their track is folded away here: aim at its group's header row
+                            m = dict(m, ly=10)
+                            m.pop('fy', None)
+                        break
                 if ln:
                     y = ln['top'] + (m['fy'] * ln['h'] if 'fy' in m else min(m.get('ly', 0) * sc, ln['h'] - 1))
                     x = tl[0] + m['xf'] * (tl[2] - tl[0]) if 'xf' in m else arr[2] - m.get('xr', 0) * sc
@@ -1041,11 +1053,11 @@ class App:
         return rect[0] + m['x'] * (rect[2] - rect[0]), rect[1] + m['y'] * (rect[3] - rect[1]), None
 
     def show_cursor(self, c, on):
-        # Only ever fade via alpha: re-showing a window every frame made macOS pull our app to the front
-        # (and Windows replay its fade-in), which is what made cursors blink and this window jump over Ableton.
+        # Never hide/show the window itself: re-showing it every frame made macOS pull our app to the front
+        # (and Windows replay its fade-in). The window stays up, fully see-through; only its drawing hides.
         if c['shown'] != on:
             c['shown'] = on
-            c['win'].attributes('-alpha', 1.0 if on else 0.0)
+            c['canvas'].itemconfigure('all', state='normal' if on else 'hidden')
 
     def mouse_buttons(self):
         if WIN:
@@ -1060,6 +1072,8 @@ class App:
         try:
             self.frame()
         except Exception as e:
+            import traceback
+            traceback.print_exc()  # shows in the Mac's Terminal window
             self.log('Display hiccup: %r' % e)
         self.root.after(16, self.tick)
 
@@ -1121,7 +1135,6 @@ class App:
         w = tk.Toplevel(self.root)
         w.overrideredirect(True)
         w.attributes('-topmost', True)
-        w.attributes('-alpha', 0.0)
         cv = tk.Canvas(w, width=CW, height=CH, highlightthickness=0, bg=KEY)
         cv.pack()
         try:
@@ -1150,6 +1163,7 @@ class App:
         cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline=BG, tags='chev2')
         cv.create_polygon([v + TIPX for v in ARROW], fill=FG, outline=BG, width=1.2, tags='arrow')
         cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline=BG, width=1.5, tags='edge')
+        cv.itemconfigure('all', state='hidden')
         c.update(win=w, canvas=cv, color=color, lx=None, ly=None, trail=collections.deque(maxlen=14))
         if WIN:  # clicks go straight through to Ableton
             w.update_idletasks()

@@ -122,55 +122,70 @@ elif sys.platform == 'darwin':
     def _kids(el):
         return _attr(el, 'AXChildren') or []
 
-    def _find(el, want, depth=0):
-        """First descendant (breadth-ish, shallow) whose name matches want(name)."""
-        if depth > 6:
-            return None
-        for c in _kids(el):
-            if want(_name(c)):
-                return c
-        for c in _kids(el):
-            hit = _find(c, want, depth + 1)
-            if hit is not None:
-                return hit
-        return None
+    PANES = ('Control', 'Browser', 'Arrangement', 'Session', 'Device Detail', 'Clip Detail', 'Status')
 
     def read(pid):
+        # Every attribute is a round trip to Ableton, so never wander into the browser or device trees:
+        # find the panes breadth-first without opening them, then open only Arrangement > Track Headers.
         if not trusted():
             return None
         app = AXUIElementCreateApplication(pid)
         win = _attr(app, 'AXMainWindow') or _attr(app, 'AXFocusedWindow')
         if win is None:
             return None
-        panes = {}
-        for name in ('Control', 'Browser', 'Arrangement', 'Session', 'Device Detail', 'Clip Detail', 'Status'):
-            el = _find(win, lambda n: n == name)
-            if el is not None and _rect(el):
-                panes[name] = _rect(el)
-        arr = _find(win, lambda n: n == 'Arrangement')
+        panes, arr_el, budget = {}, None, 300
+        level = _kids(win)
+        for _ in range(5):
+            nxt = []
+            for el in level:
+                budget -= 1
+                n = _name(el)
+                if n in PANES:
+                    r = _rect(el)
+                    if r:
+                        panes[n] = r
+                    if n == 'Arrangement':
+                        arr_el = el
+                elif budget > 0:
+                    nxt.extend(_kids(el))
+            level = nxt
+            if not level or budget <= 0:
+                break
         tl = heads = None
-        if arr is not None:
-            tl = _find(arr, lambda n: n.startswith('Timeline'))
-            heads = _find(arr, lambda n: n == 'Track Headers')
+        if arr_el is not None:
+            level = _kids(arr_el)
+            for _ in range(3):
+                nxt = []
+                for el in level:
+                    n = _name(el)
+                    if n == 'Track Headers':
+                        heads = el
+                    elif n.startswith('Timeline'):
+                        tl = el
+                    elif not n:  # only unnamed wrappers; named things are per-track mixer strips
+                        nxt.extend(_kids(el))
+                if heads is not None:
+                    break
+                level = nxt
         items = []
-        if heads is not None:
-            hr = _rect(heads)
-            width = (hr[2] - hr[0]) if hr else 0
+        hr = heads is not None and _rect(heads)
+        if hr:
+            width = hr[2] - hr[0]
 
-            def walk(node, path, depth):
+            def rows(node, depth):
                 for c in _kids(node):
-                    r, n = _rect(c), _name(c)
+                    n = _name(c)
+                    if not n:
+                        if depth < 2:
+                            rows(c, depth + 1)  # wrapper around the rows
+                        continue
                     if n.endswith('Title Bar'):
                         continue
-                    if n and r and r[3] - r[1] > 8 and r[2] - r[0] > 0.6 * width:  # a track row, not a button
-                        p = path + (n,)
-                        items.append((p, r[1], r[3] - r[1], depth))
-                        walk(c, p, depth + 1)
-                    elif depth < 3:
-                        walk(c, path, depth)  # wrapper element (outline, row container): look inside
-            walk(heads, (), 0)
-        return _finish(_rect(win), panes, arr and _rect(arr), tl and _rect(tl), items,
-                       heads and _rect(heads))
+                    r = _rect(c)
+                    if r and r[3] - r[1] > 8 and r[2] - r[0] > 0.6 * width:  # a track row, not a button
+                        items.append(((n,), r[1], r[3] - r[1], 0))  # the Mac lists group members flat
+            rows(heads, 0)
+        return _finish(_rect(win), panes, panes.get('Arrangement'), tl and _rect(tl), items, hr or None)
 
 else:
     def read(_):
@@ -190,6 +205,9 @@ if __name__ == '__main__':  # quick look: python layout.py
         if not trusted(True):
             print('Allow Terminal in System Settings > Privacy & Security > Accessibility, then run again.')
         L = read(pid)
+    t0 = __import__('time').time()
+    L = read(hwnd if sys.platform == 'win32' else pid)
+    print('read took %d ms' % ((__import__('time').time() - t0) * 1000))
     if L:
         lanes = L.pop('lanes')
         print(json.dumps(L, default=str, indent=1))

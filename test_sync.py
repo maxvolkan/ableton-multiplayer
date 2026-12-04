@@ -129,6 +129,7 @@ def fake_layout(scroll, sc, x0):
 
 a, b = app.App.__new__(app.App), app.App.__new__(app.App)
 a.lay, b.lay = fake_layout(0, 1.0, 400), fake_layout(300, 1.5, 300)
+a.lay['t'] = b.lay['t'] = time.time()
 snare_a = a.lay['lanes'][2]
 m = a.to_space(400 + 450, snare_a['top'] + 10, (0, 0, 1920, 1080))
 assert m['lane'][0] == ('Drums', 'Snare') and abs(m['xf'] - 0.5) < 1e-9, m
@@ -138,6 +139,12 @@ assert edge == 'up' and abs(x - (300 + 450 * 1.5)) < 1e-6, (x, y, edge)  # B scr
 b.lay = fake_layout(0, 1.5, 300)
 x, y, edge = b.from_space(json.loads(json.dumps(m)), (0, 0, 2560, 1440))
 assert edge is None and abs(y - (b.lay['lanes'][2]['top'] + 10 * 1.5)) < 1e-6, (x, y)
+folded = fake_layout(0, 1.5, 300)
+folded['lanes'] = [ln for ln in folded['lanes'] if ln['p'][-1] != 'Snare']  # B folded the Drums group
+x, y, edge = b.from_space.__func__(type('B', (), {'lay': folded})(), json.loads(json.dumps(m)), (0, 0, 2560, 1440))
+assert edge is None and y == folded['lanes'][0]['top'] + 15, (y, folded['lanes'][0])
+a.lay['t'] = time.time() - 5
+assert 'lane' not in a.to_space(400 + 450, snare_a['top'] + 10, (0, 0, 1920, 1080))  # stale: no lane claims
 m = a.to_space(100, 300, (0, 0, 1920, 1080))  # in the browser: offset in UI units
 assert m['pane'] == 'Browser' and b.from_space(m, (0, 0, 2560, 1440))[:2] == (150, 80 + 220 * 1.5)
 print('ok')
