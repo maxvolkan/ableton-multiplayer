@@ -1,0 +1,1040 @@
+# Ableton Multiplayer - helper app.
+# Host: runs a tiny relay on this computer and opens a free Cloudflare quick tunnel to it; the tunnel name is the code.
+# Both: bridge the Remote Script inside Ableton (localhost) to the friend, ship project files, draw the friend's cursor.
+import asyncio
+import base64
+import collections
+import glob
+import gzip
+import hashlib
+import html
+import json
+import math
+import os
+import platform
+import queue
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import tkinter as tk
+import urllib.parse
+import urllib.request
+from tkinter import filedialog, ttk
+
+import certifi
+import ssl
+from websockets.sync.client import connect
+
+import relay
+
+WIN = sys.platform == 'win32'
+PORT = 39217        # Remote Script <-> this app
+RELAY_PORT = 39218  # host's built-in relay
+SCRIPT_VERSION = 3  # must match VERSION in the Remote Script
+CHUNK = 256 * 1024
+HOME = os.path.expanduser('~')
+APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
+CFG = os.path.join(APPDIR, 'settings.json')
+HERE = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+LIBS = [os.path.join(HOME, *p, 'Ableton', 'User Library') for p in
+        (('Documents',), ('OneDrive', 'Documents'), ('Music',))]
+
+# micrographic palette: black field, hairlines, white label boxes, one yellow accent
+BG, FG, DIM, LINE, ACC = '#0c0c0c', '#e9e9e9', '#6d6d6d', '#2e2e2e', '#ffe600'
+MONO = 'Consolas' if WIN else 'Menlo'
+COLORS = [ACC, '#5ad1ff', '#ff6ad5', '#9dff6a']
+KEY = '#010203'                   # transparent colour for cursor windows
+CW, CH, TIPX, TIPY = 560, 230, 150, 70  # cursor window size and where the arrow tip sits in it
+SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+ARROW = [0, 0, 0, 18, 4.6, 13.8, 7.8, 20.6, 10.6, 19.4, 7.6, 12.8, 13.4, 12.8]
+
+try:
+    import Quartz  # macOS only (pip install pyobjc-framework-Quartz): lets us find Ableton's window + mouse buttons
+except ImportError:
+    Quartz = None
+
+if WIN:
+    import ctypes
+    from ctypes import wintypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # real pixels, so cursor maths matches window positions
+    except Exception:
+        pass
+    user32 = ctypes.windll.user32
+
+
+def ableton_window():
+    """(hwnd, title) of Ableton's main window, or (None, None). Windows only."""
+    if not WIN:
+        return None, None
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, _):
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n and user32.IsWindowVisible(hwnd):
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            if ' - Ableton Live' in buf.value:
+                found.append((hwnd, buf.value))
+                return False
+        return True
+    user32.EnumWindows(cb, 0)
+    return found[0] if found else (None, None)
+
+
+def window_pid(hwnd):
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def set_name(title):
+    name = title.split(' - Ableton Live')[0].rstrip('*').strip()
+    return re.sub(r'\s*\[.*\]$', '', name)
+
+
+def find_open_set(name):
+    """Guess the open set's .als from Ableton's own log and recent-files list."""
+    logs = glob.glob(os.path.join(os.environ.get('APPDATA', ''), 'Ableton', 'Live *', 'Preferences', 'Log.txt'))
+    logs += glob.glob(os.path.join(HOME, 'Library', 'Preferences', 'Ableton', 'Live *', 'Log.txt'))
+    if not logs:
+        return None
+    log = max(logs, key=os.path.getmtime)
+    with open(log, 'rb') as fh:
+        fh.seek(max(0, os.path.getsize(log) - 4_000_000))
+        text = fh.read().decode('utf-8', 'replace')
+    cands = re.findall(r'Loading document "([^"]+\.als)"', text)[::-1]
+    if name is None:  # no window title to check against: trust only the latest load
+        cands = cands[:1]
+    else:
+        try:
+            prefs = open(os.path.join(os.path.dirname(log), 'Preferences.cfg'), 'rb').read()
+            cands += [p.decode('utf-8', 'replace') for p in
+                      re.findall(rb'(?:[A-Za-z]:|/Users)/[^\x00-\x1f"<>|]*?\.als', prefs)]
+        except OSError:
+            pass
+    for p in cands:
+        p = os.path.normpath(p)
+        if '/Templates/' in p.replace('\\', '/') or 'Defaults' in p or not os.path.isfile(p):
+            if name is None:
+                return None
+            continue
+        if name is None or os.path.splitext(os.path.basename(p))[0] == name:
+            return p
+    return None
+
+
+def safe_rel(rel):
+    """Turn a path from the friend into a local relative path, refusing anything that escapes the project."""
+    parts = rel.replace('\\', '/').split('/')
+    if rel.startswith(('/', '\\')) or any(p in ('', '.', '..') or ':' in p for p in parts):
+        raise ValueError('refusing path %r' % rel)
+    return os.path.join(*parts)
+
+
+def walk(obj, fn):
+    if isinstance(obj, list):
+        return [walk(x, fn) for x in obj]
+    if isinstance(obj, dict):
+        return {k: walk(v, fn) for k, v in obj.items()}
+    return fn(obj) if isinstance(obj, str) else obj
+
+
+def open_file(path):
+    if WIN:
+        os.startfile(path)
+    else:
+        subprocess.Popen(['open', path])
+
+
+def install_script():
+    """Copy the Remote Script into Ableton's User Library. Returns a message, or None if already up to date."""
+    src = os.path.join(HERE, 'remote_script', 'AbletonMultiplayer', '__init__.py')
+    for lib in LIBS:
+        if os.path.isdir(lib):
+            dst_dir = os.path.join(lib, 'Remote Scripts', 'AbletonMultiplayer')
+            dst = os.path.join(dst_dir, '__init__.py')
+            if os.path.isfile(dst) and open(dst, 'rb').read() == open(src, 'rb').read():
+                return None
+            os.makedirs(dst_dir, exist_ok=True)
+            shutil.copy(src, dst)
+            return 'Installed the Ableton script. If Ableton is open, restart it.'
+    return 'Could not find your Ableton User Library. Is Ableton installed?'
+
+
+def download(url, path):
+    with urllib.request.urlopen(url, context=SSL_CTX) as r, open(path, 'wb') as fh:
+        shutil.copyfileobj(r, fh)
+
+
+def cloudflared():
+    exe = os.path.join(APPDIR, 'bin', 'cloudflared.exe' if WIN else 'cloudflared')
+    if os.path.isfile(exe):
+        return exe
+    os.makedirs(os.path.dirname(exe), exist_ok=True)
+    base = 'https://github.com/cloudflare/cloudflared/releases/latest/download/'
+    if WIN:
+        download(base + 'cloudflared-windows-amd64.exe', exe + '.part')
+        os.replace(exe + '.part', exe)
+    else:
+        arch = 'arm64' if platform.machine() == 'arm64' else 'amd64'
+        tgz = exe + '.tgz'
+        download(base + 'cloudflared-darwin-%s.tgz' % arch, tgz)
+        with tarfile.open(tgz) as tf:
+            tf.extract('cloudflared', os.path.dirname(exe), filter='data')
+        os.remove(tgz)
+        os.chmod(exe, 0o755)
+    return exe
+
+
+def resolve(host):
+    """Normal DNS first; if that says "no such name" (brand-new tunnel names take a while to reach every ISP),
+    ask Cloudflare's DNS directly over HTTPS."""
+    try:
+        return socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)[0][4][0]
+    except socket.gaierror:
+        req = urllib.request.Request('https://1.1.1.1/dns-query?name=%s&type=A' % urllib.parse.quote(host),
+                                     headers={'accept': 'application/dns-json'})
+        ips = [a['data'] for a in json.load(urllib.request.urlopen(req, timeout=10, context=SSL_CTX)).get('Answer', [])
+               if a.get('type') == 1]
+        if not ips:
+            raise
+        return ips[0]
+
+
+def open_ws(url, **kw):
+    u = urllib.parse.urlsplit(url)
+    if u.scheme == 'wss':  # connect to the resolved address ourselves; TLS still checks the real hostname
+        sock = socket.create_connection((resolve(u.hostname), u.port or 443), timeout=30)
+        return connect(url, sock=sock, ssl=SSL_CTX, **kw)
+    return connect(url, **kw)
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        os.makedirs(APPDIR, exist_ok=True)
+        try:
+            self.cfg = json.load(open(CFG))
+        except Exception:
+            self.cfg = {}
+        self.q = queue.Queue()           # callables to run on the tk thread
+        self.ws = None
+        self.wslock = threading.Lock()
+        self.local = None
+        self.local_t = 0
+        self.script_ver = None
+        self.llock = threading.Lock()
+        self.sending = threading.Lock()  # one project transfer at a time
+        self.role = None
+        self.code = ''
+        self.me = self.cfg.get('name') or os.environ.get('USERNAME') or os.environ.get('USER') or 'me'
+        self.als = None
+        self.projdir = None
+        self.rels = {}                   # local abs path -> project-relative name the friend knows it by
+        self.shared = set()              # project-relative files both sides have
+        self.ready = False               # safe to apply friend's changes to the open set?
+        self.wait_reload = None
+        self.got_project = False
+        self.recv_total = self.recv_done = 0
+        self.tunnel = None
+        self.mine = self.theirs = None   # (digest, names) of each side's set
+        self.theirs_t = 0
+        self.prev_diff = set()
+        self.missing = {'You': [], 'Friend': []}
+        self.peer, self.peer_t = None, 0
+        self.feed_rows = {}
+        self.cursors = {}
+        self.last_sent = (None, 0)
+        self.ab_cache = (0, None, None)
+        self.frame_t = time.time()
+        self.ab_text = None
+        self._ui()
+        msg = install_script()
+        if msg:
+            self.log(msg)
+        self._bg(self.local_server)
+        self.root.protocol('WM_DELETE_WINDOW', self.quit)
+        root.after(16, self.tick)
+        root.after(4000, self.check_sync)
+
+    # ---------- window ----------
+    def _ui(self):
+        r = self.root
+        r.title('Ableton Multiplayer')
+        r.geometry('640x600')
+        r.minsize(520, 460)
+        r.configure(bg=BG)
+        if WIN:
+            try:  # dark title bar
+                r.update_idletasks()
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(user32.GetParent(r.winfo_id()), 20,
+                                                           ctypes.byref(ctypes.c_int(1)), 4)
+            except Exception:
+                pass
+        st = ttk.Style()
+        st.theme_use('clam')
+        st.configure('Treeview', background=BG, fieldbackground=BG, foreground=FG, font=(MONO, 9),
+                     rowheight=20, borderwidth=0)
+        st.map('Treeview', background=[('selected', '#1e1e1e')], foreground=[('selected', FG)])
+        st.layout('Treeview', [('Treeview.treearea', {'sticky': 'nswe'})])
+        st.configure('bar.Horizontal.TProgressbar', troughcolor=LINE, background=FG, bordercolor=BG,
+                     lightcolor=FG, darkcolor=FG, thickness=3)
+
+        f = tk.Frame(r, bg=BG, padx=28, pady=22)
+        f.pack(fill='both', expand=True)
+        tk.Label(f, text='Ableton Multiplayer', font=('Arial', 22), fg=ACC, bg=BG).pack(anchor='w')
+        self.ab_lbl = tk.Label(f, font=(MONO, 9), fg=DIM, bg=BG, wraplength=580, justify='left')
+        self.ab_lbl.pack(anchor='w', pady=(2, 16))
+
+        self.start_box = tk.Frame(f, bg=BG)
+        self.start_box.pack(fill='x')
+        top = tk.Frame(self.start_box, bg=BG)
+        top.pack(fill='x', pady=(0, 10))
+        tk.Label(top, text='NAME', font=(MONO, 8, 'bold'), fg=DIM, bg=BG, width=6, anchor='w').pack(side='left')
+        self.name_e = self.entry(top, 16)
+        self.name_e.insert(0, self.me)
+        self.name_e.pack(side='left', ipady=3)
+        bottom = tk.Frame(self.start_box, bg=BG)
+        bottom.pack(fill='x')
+        self.btn(bottom, 'SHARE MY OPEN SET', self.start_host).pack(side='left')
+        tk.Label(bottom, text='  or  ', font=(MONO, 9), fg=DIM, bg=BG).pack(side='left')
+        self.code_e = self.entry(bottom, 28)
+        self.code_e.pack(side='left', ipady=3, fill='x', expand=True)
+        self.code_e.bind('<Return>', lambda e: self.start_join())
+        tk.Label(bottom, text=' ', bg=BG).pack(side='left')
+        self.btn(bottom, 'JOIN', self.start_join).pack(side='left')
+
+        self.say_lbl = tk.Label(f, text='Share the set you have open, or paste a code and join.', font=(MONO, 11), fg=FG, bg=BG, wraplength=580, justify='left', anchor='w')
+        self.say_lbl.pack(fill='x', pady=(14, 0))
+        self.code_row = tk.Frame(f, bg=BG)
+        self.code_lbl = tk.Label(self.code_row, font=(MONO, 15, 'bold'), fg=ACC, bg=BG)
+        self.code_lbl.pack(side='left')
+        self.btn(self.code_row, 'COPY', self.copy_code).pack(side='left', padx=12)
+        self.prog = ttk.Progressbar(f, maximum=100, style='bar.Horizontal.TProgressbar')
+
+        self.sync_row = tk.Frame(f, bg=BG)
+        self.sync_lbl = tk.Label(self.sync_row, font=(MONO, 10), fg=DIM, bg=BG)
+        self.sync_lbl.pack(side='left')
+        self.fix_btn = self.btn(self.sync_row, 'FIX', self.fix_sync)
+        self.resend_btn = self.btn(self.sync_row, 'RE-SEND PROJECT', self.resend)
+        self.warn_lbl = tk.Label(f, font=(MONO, 9), fg=ACC, bg=BG, wraplength=580, justify='left')
+
+        self.feed = ttk.Treeview(f, columns=('who', 'what'), show='', height=8)
+        self.feed.column('who', width=110, stretch=False)
+        self.feed.column('what', width=440)
+        self.feed.tag_configure('you', foreground=FG)
+        self.feed.tag_configure('friend', foreground=ACC)
+        self.feed.tag_configure('sys', foreground=DIM)
+        self.feed.pack(side='bottom', fill='both', expand=True, pady=(16, 0))
+        tk.Frame(f, height=1, bg=LINE).pack(side='bottom', fill='x')
+
+    def btn(self, parent, text, cmd):
+        b = tk.Label(parent, text=text, bg=FG, fg=BG, font=(MONO, 9, 'bold'), padx=12, pady=5, cursor='hand2')
+        b.bind('<Button-1>', lambda e: cmd())
+        b.bind('<Enter>', lambda e: b.config(bg=ACC))
+        b.bind('<Leave>', lambda e: b.config(bg=FG))
+        return b
+
+    def entry(self, parent, width):
+        return tk.Entry(parent, width=width, bg=FG, fg=BG, relief='flat', font=(MONO, 10, 'bold'),
+                        insertbackground=BG, selectbackground=ACC, selectforeground=BG)
+
+    def ui(self, fn, *a, **kw):
+        """Run fn on the tk thread (background threads must never touch widgets)."""
+        self.q.put(lambda: fn(*a, **kw))
+
+    def _bg(self, fn, *a):
+        threading.Thread(target=fn, args=a, daemon=True).start()
+
+    def log(self, msg):
+        self.ui(self.add_feed, '', None, msg)
+
+    def say(self, msg):
+        self.ui(self.say_lbl.config, text=msg)
+        self.log(msg)
+
+    def add_feed(self, who, key, text):
+        """New row at the top; repeated changes to the same knob within 4s update one row instead of spamming."""
+        now = time.time()
+        vals = (who, text)
+        tag = 'sys' if not who else ('you' if who == 'You' else 'friend')
+        row = self.feed_rows.get((who, key)) if key else None
+        if row and now - row[1] < 4 and self.feed.exists(row[0]):
+            self.feed.item(row[0], values=vals)
+            self.feed.move(row[0], '', 0)
+            iid = row[0]
+        else:
+            iid = self.feed.insert('', 0, values=vals, tags=(tag,))
+            kids = self.feed.get_children()
+            if len(kids) > 500:
+                self.feed.delete(*kids[500:])
+        if key:
+            self.feed_rows[(who, key)] = (iid, now)
+
+    def copy_code(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.code)
+        self.log('Code copied. Paste it to your friend.')
+
+    def quit(self):
+        if self.tunnel:  # (also killed at exit below, in case the window dies some other way)
+            self.tunnel.terminate()
+        self.root.destroy()
+
+    def lock_start(self):
+        self.me = self.name_e.get().strip() or 'me'
+        self.cfg['name'] = self.me
+        json.dump(self.cfg, open(CFG, 'w'))
+        self.start_box.pack_forget()
+        self.sync_row.pack(fill='x', pady=(12, 0), after=self.say_lbl)
+
+    # ---------- host ----------
+    def start_host(self):
+        hwnd, title = ableton_window()
+        name = set_name(title) if title else None
+        if WIN and not title:
+            return self.say('Open Ableton with the set you want to share, then press the button again.')
+        if name and name.lower().startswith('untitled'):
+            return self.say('Save your set first (File > Save Live Set As...), then press the button again.')
+        als = find_open_set(name) or filedialog.askopenfilename(
+            title='Which set are you sharing?', filetypes=[('Ableton set', '*.als')])
+        if not als:
+            return
+        self.als, self.projdir = os.path.abspath(als), os.path.dirname(os.path.abspath(als))
+        self.role, self.ready = 'host', True
+        self.lock_start()
+        self.resend_btn.pack(side='right')
+        self.log('Sharing ' + self.als)
+        self.when_saved(lambda: self._bg(self.host_thread))
+
+    def when_saved(self, then):
+        hwnd, title = ableton_window()
+        if title and '*' in title.split(' - Ableton Live')[0]:
+            self.say_lbl.config(text='PRESS CTRL+S IN ABLETON TO SAVE YOUR SET. WAITING...')
+            return self.root.after(1000, self.when_saved, then)
+        then()
+
+    def host_thread(self):
+        threading.Thread(target=lambda: asyncio.run(relay.main('127.0.0.1', RELAY_PORT)), daemon=True).start()
+        if os.environ.get('AMP_LOCAL'):  # tests: skip the internet tunnel
+            code = 'ws://127.0.0.1:%d/s' % RELAY_PORT
+        else:
+            try:
+                if not os.path.isfile(os.path.join(APPDIR, 'bin', 'cloudflared.exe' if WIN else 'cloudflared')):
+                    self.say('One-time setup: downloading the connection helper (about 50 MB)...')
+                else:
+                    self.say('Opening a connection...')
+                code = self.open_tunnel()
+            except Exception as e:
+                return self.say('Could not open a connection to the internet: %s. Try again in a minute.' % e)
+        self.code = code
+        self.ui(self.code_lbl.config, text=code)
+        self.ui(self.code_row.pack, fill='x', pady=(6, 0), after=self.say_lbl)
+        self.say('Send this code to your friend. They paste it and press Join.')
+        self.ws_loop('ws://127.0.0.1:%d/s' % RELAY_PORT)
+
+    def open_tunnel(self):
+        p = subprocess.Popen([cloudflared(), 'tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:%d' % RELAY_PORT],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                             creationflags=0x08000000 if WIN else 0)  # no console window
+        self.tunnel = p
+        code = None
+        for line in p.stderr:
+            m = re.search(r'https://([a-z0-9]+(?:-[a-z0-9]+)+)\.trycloudflare\.com', line)
+            if m:
+                code = m.group(1)
+            if code and 'Registered tunnel connection' in line:  # only hand out the code once it actually works
+                self._bg(lambda: [None for _ in p.stderr])  # keep draining so it never blocks
+                return code
+        raise RuntimeError('the free tunnel service did not answer')
+
+    def resend(self):
+        self.when_saved(lambda: self._bg(self.send_project))
+
+    # ---------- join ----------
+    def start_join(self):
+        code = self.code_e.get().strip()
+        if not code:
+            return self.say('Paste the code your friend sent you first.')
+        if code.startswith(('ws://', 'wss://')):
+            url = code
+        else:
+            m = re.search(r'([a-z0-9]+(?:-[a-z0-9]+)+)', code.lower().replace(' ', '-'))
+            if not m:
+                return self.say("That doesn't look like a code. It's a few words joined by dashes.")
+            url = 'wss://%s.trycloudflare.com/s' % m.group(1)
+        self.role = 'join'
+        self.code = code
+        self.lock_start()
+        self.say('Connecting...')
+        self._bg(self.ws_loop, url)
+
+    # ---------- relay ----------
+    def send(self, msg, block=True):
+        if not self.wslock.acquire(blocking=block):
+            return False
+        try:
+            if self.ws:
+                self.ws.send(json.dumps(msg))
+                return True
+        except Exception:
+            pass
+        finally:
+            self.wslock.release()
+        return False
+
+    def hello(self, kind):
+        self.send({'t': kind, 'role': self.role, 'name': self.me, 'have': self.got_project or self.role == 'host'})
+        if self.missing['You']:
+            self.send({'t': 'missing', 'list': self.missing['You']})
+
+    def ws_loop(self, url):
+        fails = 0
+        while True:
+            try:
+                with open_ws(url, max_size=None, open_timeout=30) as ws:
+                    self.ws, fails = ws, 0
+                    if self.role == 'join' and not self.got_project:
+                        self.say('Connected. Waiting for the host...')
+                    self.hello('hello')
+                    for raw in ws:
+                        try:
+                            self.on_remote(json.loads(raw))
+                        except Exception as e:
+                            self.log('Skipped a message: %s' % e)
+            except Exception as e:
+                fails += 1
+                if fails in (1, 5) and self.role == 'join':
+                    self.say("Can't reach the host yet (%s). Check the code; still trying..." % type(e).__name__)
+            self.ws = None
+            time.sleep(2)
+
+    def cursor(self, name):
+        if name not in self.cursors:
+            self.cursors[name] = {'x': .5, 'y': .5, 'sel': '', 'down': False, 'rdown': False, 'ripple': 0,
+                                  'rripple': 0, 'win': None, 'seen': 0, 'press': None, 'drag': False,
+                                  'moved_t': time.time(), 'value': '', 'value_t': 0}
+        return self.cursors[name]
+
+    def on_remote(self, m):
+        t = m['t']
+        now = time.time()
+        if 'name' in m:
+            self.peer, self.peer_t = m['name'], now
+        if t in ('hello', 'hi'):
+            self.log('%s is here.' % m['name'])
+            if t == 'hello':
+                self.hello('hi')
+            if self.role == 'host':
+                self.say('%s joined. Send the code to anyone else who wants in.' % m['name'])
+                if m['role'] == 'join' and not m['have']:
+                    self._bg(self.send_project)
+        elif t == 'cur':
+            c = self.cursor(m['name'])
+            if m.get('hide'):
+                c['seen'] = 0
+                return
+            if 'tx' not in c:
+                c['x'], c['y'] = m['x'], m['y']
+            elif abs(m['x'] - c['tx']) + abs(m['y'] - c['ty']) > 0.001:
+                c['moved_t'] = now
+            c['tx'], c['ty'], c['seen'] = m['x'], m['y'], now
+            down = m.get('down', False)
+            if down and not c['down']:
+                c['ripple'], c['press'] = now, (m['x'], m['y'])
+            if down and c['press'] and abs(m['x'] - c['press'][0]) + abs(m['y'] - c['press'][1]) > 0.006:
+                c['drag'] = True
+            if not down:
+                c['drag'], c['press'] = False, None
+            c['down'] = down
+            if m.get('rdown') and not c['rdown']:
+                c['rripple'] = now
+            c['rdown'] = m.get('rdown', False)
+        elif t == 'begin':
+            self.projdir = os.path.join(APPDIR, 'Sessions', safe_rel(m['name']))
+            self.recv_total, self.recv_done = m['total'], 0
+            self.say('Downloading the project from %s (%d MB)...' % (m['from'], m['total'] // 1_000_000))
+            self.ui(self.prog.pack, fill='x', pady=6, after=self.say_lbl)
+        elif t == 'file':
+            path = os.path.join(self.projdir, safe_rel(m['rel']))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            data = base64.b64decode(m['data'])
+            try:
+                with open(path, 'wb' if m['i'] == 0 else 'ab') as fh:
+                    fh.write(data)
+            except PermissionError:
+                return self.log('Could not update %s (Ableton is using it).' % m['rel'])
+            self.recv_done += len(data)
+            if self.recv_total:
+                self.ui(self.prog.config, value=100 * self.recv_done / self.recv_total)
+            if m['i'] == m['n'] - 1:
+                self.shared.add(m['rel'])
+                self.rels[os.path.normpath(path)] = m['rel']
+        elif t == 'proj':
+            self.open_project(m)
+        elif t == 'live':
+            c = self.cursor(m['name'])
+            sel = m['set'].pop('v.sel', None)
+            if sel:
+                c['sel'] = sel
+            if m.get('full'):
+                self.ui(self.add_feed, m['name'], None, 'Sent their whole set state (%d settings)' % len(m['set']))
+            else:
+                self.show_changes(m['name'], m)
+                infos = [v for k, v in m.get('info', {}).items() if k != 'v.sel']
+                if infos:  # little value bubble next to their cursor
+                    c['value'], c['value_t'] = infos[-1].split(' › ')[-1], now
+            if self.ready and (m['ops'] or m['set']):
+                self.to_local({'ops': m['ops'], 'set': walk(m['set'], self.path_in)})
+        elif t == 'need_full' and self.role == 'host':
+            self.to_local({'full': 'push'})
+        elif t == 'digest':
+            self.theirs, self.theirs_t = (m['d'], m['names']), now
+            self.compare()
+        elif t == 'missing':
+            self.missing['Friend'] = m['list']
+            self.ui(self.show_warn)
+
+    def show_changes(self, who, m):
+        for op in m.get('ops', []):
+            text = {'track+': 'Added a track', 'track-': 'Deleted track %d' % (op.get('i', 0) + 1),
+                    'dev+': 'Added %s to %s' % (op.get('name'), op.get('track')),
+                    'dev-': 'Removed a device'}.get(op['op'], op['op'])
+            self.ui(self.add_feed, who, None, text)
+        for k, text in m.get('info', {}).items():
+            if k != 'v.sel':
+                self.ui(self.add_feed, who, k, text)
+
+    # ---------- project files ----------
+    def rel_for(self, path):
+        path = os.path.normpath(path)
+        if path in self.rels:
+            return self.rels[path]
+        try:
+            rel = os.path.relpath(path, self.projdir)
+        except ValueError:  # other drive
+            rel = '..'
+        if rel.startswith('..'):
+            rel = os.path.join('Samples', 'Imported', os.path.basename(path))
+            n = 1
+            while rel.replace(os.sep, '/') in self.rels.values():
+                n += 1
+                rel = os.path.join('Samples', 'Imported', '%d-%s' % (n, os.path.basename(path)))
+        self.rels[path] = rel.replace(os.sep, '/')
+        return self.rels[path]
+
+    def send_file(self, path, rel, progress=None):
+        size = os.path.getsize(path)
+        n = max(1, -(-size // CHUNK))
+        with open(path, 'rb') as fh:
+            for i in range(n):
+                self.send({'t': 'file', 'rel': rel, 'i': i, 'n': n, 'data': base64.b64encode(fh.read(CHUNK)).decode()})
+                if progress:
+                    progress(min(CHUNK, size - i * CHUNK))
+        self.shared.add(rel)
+
+    def send_project(self):
+        if not self.sending.acquire(blocking=False):
+            return
+        try:
+            # Only what the set actually uses (wherever it lives on disk), so no "Collect All and Save" needed.
+            xml = gzip.open(self.als).read().decode('utf-8', 'replace')
+            files, remap = {}, {}
+            for raw in set(re.findall(r'<Path Value="([^"]*)"', xml)):
+                p = html.unescape(raw)
+                if p and os.path.isfile(p):
+                    files[os.path.normpath(p)] = remap[raw] = self.rel_for(p)
+            files[self.als] = os.path.basename(self.als)
+            total = sum(os.path.getsize(f) for f in files)
+            self.send({'t': 'begin', 'name': os.path.basename(self.projdir), 'total': total, 'from': self.me})
+            self.say('Sending the project (%d files, %d MB)...' % (len(files), total // 1_000_000))
+            self.ui(self.prog.pack, fill='x', pady=6, after=self.say_lbl)
+            done = [0]
+
+            def progress(n):
+                done[0] += n
+                self.ui(self.prog.config, value=100 * done[0] / max(total, 1))
+            for path, rel in sorted(files.items(), key=lambda kv: kv[0] == self.als):  # the set itself goes last
+                self.send_file(path, rel, progress)
+            self.send({'t': 'proj', 'als': os.path.basename(self.als), 'map': remap})
+            self.say('Project sent. Your friend is opening it.')
+            self.ui(self.prog.pack_forget)
+        except Exception as e:
+            self.say('Sending the project failed: %s' % e)
+        finally:
+            self.sending.release()
+
+    def open_project(self, m):
+        als = os.path.join(self.projdir, safe_rel(m['als']))
+        if not als.endswith('.als'):
+            raise ValueError('not an .als')
+        xml = gzip.open(als).read().decode('utf-8')
+        for raw, rel in m['map'].items():  # point sample paths at our downloaded copies
+            local = os.path.join(self.projdir, safe_rel(rel)).replace('\\', '/')
+            xml = xml.replace('<Path Value="%s"' % raw, '<Path Value="%s"' % html.escape(local))
+        with gzip.open(als, 'wb') as fh:
+            fh.write(xml.encode('utf-8'))
+        self.got_project, self.ready, self.wait_reload = True, False, time.time()
+        self.ui(self.prog.pack_forget)
+        self.say('Opening the project in Ableton. If it asks about saving your old set, pick whatever you like.')
+        open_file(als)
+
+    def path_out(self, s):
+        """Local absolute sample path -> '@proj/rel', shipping the file to the friend if they lack it."""
+        if not (os.path.isabs(s) and os.path.isfile(s)):
+            return s
+        rel = self.rel_for(s)
+        if rel not in self.shared:
+            self.log('Sending sample ' + rel)
+            self.send_file(s, rel)
+        return '@proj/' + rel
+
+    def path_key(self, s):
+        return '@proj/' + self.rel_for(s) if os.path.isabs(s) and os.path.isfile(s) else s
+
+    def path_in(self, s):
+        return os.path.join(self.projdir, safe_rel(s[6:])) if s.startswith('@proj/') else s
+
+    # ---------- Ableton side ----------
+    def local_server(self):
+        srv = socket.socket()
+        try:
+            srv.bind(('127.0.0.1', PORT))
+        except OSError:
+            return self.say('Another copy of Ableton Multiplayer is already running. Close this one.')
+        srv.listen(1)
+        while True:
+            conn, _ = srv.accept()
+            self.local, self.local_t, self.script_ver = conn, time.time(), None
+            if self.wait_reload:
+                self.ready, self.wait_reload = True, None
+                self.say("You're in! Everything you both change now syncs.")
+                self.send({'t': 'need_full'})  # pick up the host's unsaved tweaks
+            self._bg(self.local_reader, conn)
+
+    def local_reader(self, conn):
+        try:
+            for line in conn.makefile('rb'):
+                try:
+                    self.from_ableton(json.loads(line))
+                except Exception as e:  # one odd message must not cut Ableton off
+                    self.log('Skipped a message from Ableton: %r' % e)
+        except Exception as e:
+            self.log('Lost Ableton: %s' % e)
+        if self.local is conn:
+            self.local = None
+
+    def from_ableton(self, m):
+        if 'hello' in m:
+            self.script_ver = m['hello']
+            return
+        if 'missing' in m:
+            self.missing['You'] = m['missing']
+            self.send({'t': 'missing', 'list': m['missing']})
+            return self.ui(self.show_warn)
+        if 'failed' in m:
+            return self.log("Couldn't copy a change from your friend: " + m['failed'])
+        if m.get('tag') == 'digest':
+            return self.make_digest(m['set'])
+        if not (self.ws and self.ready and self.projdir):
+            return
+        if m.get('tag') == 'push':
+            self.send({'t': 'live', 'name': self.me, 'full': True, 'ops': [], 'set': walk(m['set'], self.path_out),
+                       'info': m.get('info', {}), 'ranges': m.get('ranges', {})})
+            return self.log('Sent your whole set state to everyone.')
+        self.show_changes('You', m)
+        self.send({'t': 'live', 'name': self.me, 'ops': m.get('ops', []), 'set': walk(m['set'], self.path_out),
+                   'info': m.get('info', {})})
+
+    def to_local(self, msg):
+        with self.llock:
+            try:
+                self.local.sendall((json.dumps(msg) + '\n').encode())
+            except Exception:
+                pass
+
+    # ---------- are we in sync? ----------
+    def check_sync(self):
+        if self.ready and self.local and self.ws:
+            self.to_local({'full': 'digest'})
+        self.root.after(4000, self.check_sync)
+
+    def make_digest(self, vals):
+        groups = {}
+        for k, v in vals.items():
+            if not k.startswith('v.'):
+                groups.setdefault(k.split('.')[0], []).append([k, walk(v, self.path_key)])
+        dig = {g: hashlib.md5(json.dumps(sorted(items)).encode()).hexdigest()[:12] for g, items in groups.items()}
+        names = {g: vals.get(g + '.name', {'s': 'Tempo/transport', 'm': 'Main'}.get(g, g)) for g in groups}
+        self.mine = (dig, names)
+        self.send({'t': 'digest', 'd': dig, 'names': names})
+        self.compare()
+
+    def compare(self):
+        if not (self.mine and self.theirs):
+            return
+        a, b = self.mine[0], self.theirs[0]
+        diff = set(g for g in set(a) | set(b) if a.get(g) != b.get(g))
+        sure = diff & self.prev_diff  # ignore mismatches that only exist mid-edit
+        self.prev_diff = diff
+        names = dict(self.theirs[1], **self.mine[1])
+        tracks = lambda d: len([g for g in d if g[0] == 't'])
+        if not sure:
+            text = '✓ In sync'
+        elif tracks(a) != tracks(b):
+            text = '✕ Different tracks. Host: re-send the project.'
+        else:
+            text = '✕ Out of sync: ' + ', '.join(sorted(str(names.get(g, g)) for g in sure)[:4])
+        self.ui(self.show_sync, text, bool(sure))
+
+    def show_sync(self, text, bad):
+        self.sync_lbl.config(text=text, fg=ACC if bad else FG)
+        if bad:
+            self.fix_btn.pack(side='left', padx=10)
+        else:
+            self.fix_btn.pack_forget()
+
+    def fix_sync(self):
+        if self.role == 'host':
+            self.to_local({'full': 'push'})
+        else:
+            self.send({'t': 'need_full'})
+        self.prev_diff = set()
+        self.log("Copying the host's set state to everyone...")
+
+    def show_warn(self):
+        lines = []
+        if self.missing['You']:
+            lines.append("Missing on your computer (won't sync): " + ', '.join(self.missing['You']))
+        if self.missing['Friend']:
+            lines.append("Missing on your friend's computer: " + ', '.join(self.missing['Friend']))
+        self.warn_lbl.config(text='\n'.join(lines))
+        if lines:
+            self.warn_lbl.pack(anchor='w', pady=(8, 0), after=self.sync_row)
+        else:
+            self.warn_lbl.pack_forget()
+
+    # ---------- the frame loop: queued UI work, my cursor out, friend cursors in ----------
+    def ableton_rect(self):
+        """Ableton's window rect while Ableton (or one of its plugin windows) is in front, else None."""
+        if Quartz:
+            return self.mac_ableton_rect()
+        if not WIN:  # ponytail: no way to see other apps' windows here, so use the whole screen
+            return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        t, hwnd, pid = self.ab_cache
+        if time.time() - t > 1:
+            hwnd, _ = ableton_window()
+            pid = window_pid(hwnd) if hwnd else None
+            self.ab_cache = (time.time(), hwnd, pid)
+        if not hwnd or window_pid(user32.GetForegroundWindow()) != pid:
+            return None
+        r = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+        return r.left, r.top, r.right, r.bottom
+
+    def mac_ableton_rect(self):
+        t, rect = self.ab_cache[0], self.ab_cache[1]
+        if time.time() - t < 0.25:  # the window list is slowish to fetch; 4x a second is plenty
+            return rect
+        rect = None
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements, Quartz.kCGNullWindowID)
+        normal = [w for w in wins if w.get('kCGWindowLayer') == 0]  # front-to-back; skips our floating cursors
+        if normal and normal[0].get('kCGWindowOwnerName') == 'Live':  # Ableton is the app in front
+            b = max((w['kCGWindowBounds'] for w in normal if w.get('kCGWindowOwnerName') == 'Live'),
+                    key=lambda b: b['Width'] * b['Height'])  # its main window, not a plugin window
+            rect = (b['X'], b['Y'], b['X'] + b['Width'], b['Y'] + b['Height'])
+        self.ab_cache = (time.time(), rect, None)
+        return rect
+
+    def mouse_buttons(self):
+        if WIN:
+            return bool(user32.GetAsyncKeyState(1) & 0x8000), bool(user32.GetAsyncKeyState(2) & 0x8000)
+        if Quartz:
+            st = Quartz.kCGEventSourceStateCombinedSessionState
+            return (bool(Quartz.CGEventSourceButtonState(st, Quartz.kCGMouseButtonLeft)),
+                    bool(Quartz.CGEventSourceButtonState(st, Quartz.kCGMouseButtonRight)))
+        return False, False
+
+    def tick(self):
+        while not self.q.empty():
+            self.q.get()()
+        now = time.time()
+        dt, self.frame_t = min(now - self.frame_t, 0.1), now
+        if self.local is None:
+            ab = ('○ Ableton not connected. In Ableton: Settings › Link, Tempo & MIDI › Control Surface › '
+                  'AbletonMultiplayer', DIM)
+        elif self.script_ver != SCRIPT_VERSION and now - self.local_t > 3:
+            ab = ('○ Restart Ableton to finish updating.', ACC)
+        else:
+            peer = self.peer if self.peer and now - self.peer_t < 15 else None
+            ab = ('● Ableton connected' + ('  ·  with ' + peer if peer else ''), FG)
+        if ab != self.ab_text:
+            self.ab_text = ab
+            self.ab_lbl.config(text=ab[0], fg=ab[1])
+        if self.wait_reload and now - self.wait_reload > 90:
+            self.ready, self.wait_reload = True, None  # Ableton never reconnected; assume the set is open
+            self.say('Live sync is on.')
+
+        rect = self.ableton_rect()
+        if self.ws:
+            px, py = self.root.winfo_pointerxy()
+            msg = {'t': 'cur', 'name': self.me, 'hide': True}
+            if rect and rect[0] <= px < rect[2] and rect[1] <= py < rect[3]:
+                down, rdown = self.mouse_buttons()
+                msg = {'t': 'cur', 'name': self.me, 'down': down, 'rdown': rdown,
+                       'x': (px - rect[0]) / (rect[2] - rect[0]), 'y': (py - rect[1]) / (rect[3] - rect[1])}
+            if msg != self.last_sent[0] and now - self.last_sent[1] > 0.03 and self.send(msg, block=False):
+                self.last_sent = (msg, now)
+
+        ease = 1 - math.exp(-dt * 20)  # glide toward where the friend's mouse is; hides network jitter
+        for name, c in list(self.cursors.items()):
+            if c['win'] is None:
+                self.make_cursor(c)
+            if not rect or now - c['seen'] > 10 or 'tx' not in c:
+                c['win'].withdraw()
+                continue
+            c['x'] += (c['tx'] - c['x']) * ease
+            c['y'] += (c['ty'] - c['y']) * ease
+            sx = rect[0] + c['x'] * (rect[2] - rect[0])
+            sy = rect[1] + c['y'] * (rect[3] - rect[1])
+            self.draw_cursor(name, c, now, dt, sx, sy)
+            c['win'].geometry('+%d+%d' % (sx - TIPX, sy - TIPY))
+            c['win'].deiconify()
+        self.root.after(16, self.tick)
+
+    # ---------- friend cursor: arrow, click ripple, drag trail + chevrons, lagging label, value bubble, idle ----------
+    def make_cursor(self, c):
+        w = tk.Toplevel(self.root)
+        w.overrideredirect(True)
+        w.attributes('-topmost', True)
+        cv = tk.Canvas(w, width=CW, height=CH, highlightthickness=0, bg=KEY)
+        cv.pack()
+        try:
+            if WIN:
+                w.attributes('-transparentcolor', KEY)
+            else:
+                w.attributes('-transparent', True)
+                w.config(bg='systemTransparent')
+                cv.config(bg='systemTransparent')
+        except tk.TclError:
+            pass
+        color = COLORS[len([x for x in self.cursors.values() if x['win']]) % len(COLORS)]
+        for i in range(14):
+            cv.create_rectangle(0, 0, 0, 0, fill=color, outline='', tags=('trail', 'trail%d' % i))
+        cv.create_oval(0, 0, 0, 0, outline=color, width=2, tags='ripple')
+        cv.create_oval(0, 0, 0, 0, outline=color, width=1, tags='ripple2')
+        cv.create_rectangle(0, 0, 0, 0, outline=color, width=1.5, tags='rripple')
+        cv.create_line(0, 0, 0, 0, fill=color, tags='lead')
+        cv.create_rectangle(0, 0, 0, 0, fill=color, outline='', tags='tagbg')
+        cv.create_text(0, 0, anchor='nw', fill=BG, font=(MONO, 9, 'bold'), tags='tag')
+        cv.create_rectangle(0, 0, 0, 0, fill=BG, outline=LINE, tags='subbg')
+        cv.create_text(0, 0, anchor='nw', fill=FG, font=(MONO, 8), tags='sub')
+        cv.create_rectangle(0, 0, 0, 0, fill=FG, outline='', tags='valbg')
+        cv.create_text(0, 0, anchor='nw', fill=BG, font=(MONO, 9, 'bold'), tags='val')
+        cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline=BG, tags='chev')
+        cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline=BG, tags='chev2')
+        cv.create_polygon([v + TIPX for v in ARROW], fill=FG, outline=BG, width=1.2, tags='arrow')
+        c.update(win=w, canvas=cv, color=color, lx=None, ly=None, trail=collections.deque(maxlen=14))
+        if WIN:  # clicks go straight through to Ableton
+            w.update_idletasks()
+            hwnd = user32.GetParent(w.winfo_id())
+            user32.SetWindowLongW(hwnd, -20, user32.GetWindowLongW(hwnd, -20) | 0x80000 | 0x20)
+
+    def draw_cursor(self, name, c, now, dt, sx, sy):
+        cv = c['canvas']
+        ox, oy = sx - TIPX, sy - TIPY  # canvas origin on screen
+        idle = now - c['moved_t'] > 6 and not c['down']
+
+        # trail while dragging or moving fast
+        prev = c['trail'][-1] if c['trail'] else (sx, sy)
+        fast = math.hypot(sx - prev[0], sy - prev[1]) > 6
+        if c['drag'] or fast:
+            c['trail'].append((sx, sy))
+        elif c['trail']:
+            c['trail'].popleft()
+        pts = list(c['trail'])
+        for i in range(14):
+            item = 'trail%d' % i
+            if i < len(pts):
+                px, py = pts[i][0] - ox, pts[i][1] - oy
+                s = 1 + 2.5 * (i + 1) / len(pts)
+                cv.coords(item, px - s, py - s, px + s, py + s)
+                cv.itemconfig(item, fill=c['color'] if c['drag'] else DIM)
+            else:
+                cv.coords(item, 0, 0, 0, 0)
+
+        # left click: double ring; right click: square
+        for tag, start, grow, dur in (('ripple', c['ripple'], 16, .45), ('ripple2', c['ripple'] + .08, 26, .5)):
+            p = (now - start) / dur
+            if 0 <= p < 1:
+                r = 3 + grow * p
+                cv.coords(tag, TIPX - r, TIPY - r, TIPX + r, TIPY + r)
+            else:
+                cv.coords(tag, 0, 0, 0, 0)
+        p = (now - c['rripple']) / .45
+        r = 3 + 14 * p
+        cv.coords('rripple', *((TIPX - r, TIPY - r, TIPX + r, TIPY + r) if 0 <= p < 1 else (0, 0, 0, 0)))
+
+        # dragging: little up/down chevrons that bob, like grabbing a knob
+        if c['drag']:
+            b = 2 * math.sin(now * 14)
+            cx = TIPX + 20
+            cv.coords('chev', cx - 4, TIPY - 4 - b, cx + 4, TIPY - 4 - b, cx, TIPY - 10 - b)
+            cv.coords('chev2', cx - 4, TIPY + 8 + b, cx + 4, TIPY + 8 + b, cx, TIPY + 14 + b)
+        else:
+            cv.coords('chev', 0, 0, 0, 0, 0, 0)
+            cv.coords('chev2', 0, 0, 0, 0, 0, 0)
+
+        # arrow: squishes while pressed, goes grey when idle
+        s = 0.82 if c['down'] else 1.0
+        cv.coords('arrow', *[v * s + (TIPX if i % 2 == 0 else TIPY) for i, v in enumerate(ARROW)])
+        cv.itemconfig('arrow', fill=DIM if idle else (c['color'] if c['down'] else FG))
+
+        # name label hangs off a leader line and lags behind on a spring
+        tx, ty = sx + 26, sy + 28
+        if c['lx'] is None:
+            c['lx'], c['ly'] = tx, ty
+        k = 1 - math.exp(-dt * 9)
+        c['lx'] += (tx - c['lx']) * k
+        c['ly'] += (ty - c['ly']) * k
+        lx = min(max(c['lx'] - ox, 4), CW - 260)
+        ly = min(max(c['ly'] - oy, 4), CH - 70)
+        cv.coords('lead', TIPX + 7, TIPY + 12, lx, ly + 8)
+        cv.itemconfig('tag', text=name.upper() + ('  · IDLE' if idle else ('  · DRAG' if c['drag'] else '')))
+        cv.coords('tag', lx + 5, ly + 2)
+        x1, y1, x2, y2 = cv.bbox('tag')
+        cv.coords('tagbg', lx, ly, x2 + 5, y2 + 2)
+        cv.itemconfig('tagbg', fill=DIM if idle else c['color'])
+        sel = c['sel'] if len(c['sel']) < 54 else c['sel'][:52] + '…'
+        cv.itemconfig('sub', text=sel.upper())
+        cv.coords('sub', lx + 5, y2 + 6)
+        if sel:
+            a1, b1, a2, b2 = cv.bbox('sub')
+            cv.coords('subbg', lx, b1 - 2, a2 + 5, b2 + 2)
+        else:
+            cv.coords('subbg', 0, 0, 0, 0)
+            b2 = y2
+        if c['value'] and now - c['value_t'] < 2.5:  # what they just changed
+            cv.itemconfig('val', text=c['value'].upper())
+            cv.coords('val', lx + 5, b2 + 6)
+            a1, b1, a2, b3 = cv.bbox('val')
+            cv.coords('valbg', lx, b1 - 2, a2 + 5, b3 + 2)
+        else:
+            cv.itemconfig('val', text='')
+            cv.coords('valbg', 0, 0, 0, 0)
+
+
+if __name__ == '__main__':
+    import atexit
+    root = tk.Tk()
+    a = App(root)
+    atexit.register(lambda: a.tunnel and a.tunnel.terminate())
+    root.mainloop()
