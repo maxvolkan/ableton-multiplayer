@@ -41,7 +41,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 3  # must match VERSION in the Remote Script
-APP_VERSION = 8     # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 9     # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -135,7 +135,23 @@ def find_open_set(name):
             continue
         if name is None or os.path.splitext(os.path.basename(p))[0] == name:
             return p
-    return None
+    if name is None:
+        return None
+    # Not in the log (crash recovery, "Save As" to a new place...): look for <name>.als near the sets Ableton
+    # knows about and in the usual folders; the newest one wins.
+    roots = {os.path.dirname(os.path.dirname(os.path.normpath(p.replace('&&', '&')))) for p in cands}
+    roots |= {os.path.join(HOME, d) for d in ('Documents', 'Music', 'Desktop', 'Downloads',
+                                               os.path.join('OneDrive', 'Documents'))}
+    found, deadline = [], time.time() + 4
+    for root in roots:
+        for dirpath, dirs, files in os.walk(root):
+            if time.time() > deadline:
+                break
+            if dirpath[len(root):].count(os.sep) >= 4 or os.path.basename(dirpath) in ('Backup', 'node_modules'):
+                dirs[:] = []
+            if name + '.als' in files and not re.search(r'[\\/](BaseFiles|Crash|Preferences)[\\/]', dirpath + os.sep):
+                found.append(os.path.join(dirpath, name + '.als'))
+    return max(found, key=os.path.getmtime) if found else None
 
 
 def safe_rel(rel):
