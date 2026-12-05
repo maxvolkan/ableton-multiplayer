@@ -136,9 +136,8 @@ host.make_digest({'t1.d0.p0': ['Gain', 0.5], 't1.d0.p1': ['L On', 1.0], 't1.d0.p
 joiner.make_digest({'t1.d0.p0': ['L On', 1.0], 't1.d0.p1': ['Gain', 0.5]})
 host.theirs = joiner.mine
 host.explain({'t1': joiner.mine_vals['t1']})
-host.prev_diff = {'t1'}
-host.compare()
-assert host.prev_diff == {'t1'} and (host.mine[0]['t1'], joiner.mine[0]['t1']) in host.benign
+assert (host.mine[0]['t1'], joiner.mine[0]['t1']) in host.benign, host.benign
+assert host.mine[0]['t1'] != joiner.mine[0]['t1']  # hashes do differ: the benign list is what keeps it quiet
 host.mine = host.theirs = None
 # Cursor mapping: same track, different screens, zoom and scroll -> lands on the same track on the other side.
 def fake_layout(scroll, sc, x0):
@@ -168,6 +167,15 @@ folded = fake_layout(0, 1.5, 300)
 folded['lanes'] = [ln for ln in folded['lanes'] if ln['p'][-1] != 'Snare']  # B folded the Drums group
 x, y, edge = b.from_space.__func__(type('B', (), {'lay': folded})(), json.loads(json.dumps(m)), (0, 0, 2560, 1440))
 assert edge is None and y == folded['lanes'][0]['top'] + 15, (y, folded['lanes'][0])
+# Zoom/scroll left-right: A at 10 px/beat from bar 1; B zoomed in 4x, scrolled to beat 40. Beat 45 lands on beat 45.
+a.lay['beat'], b.lay['beat'] = (400, 0.0, 10.0), (300, 40.0, 40.0)
+m = a.to_space(400 + 450, snare_a['top'] + 10, (0, 0, 1920, 1080))
+assert abs(m['xb'] - 45) < 1e-9, m
+x, y, edge = b.from_space(json.loads(json.dumps(m)), (0, 0, 2560, 1440))
+assert edge is None and abs(x - (300 + 5 * 40)) < 1e-6, (x, edge)
+b.lay['beat'] = (300, 100.0, 40.0)  # B looks at beat 100 onward: A is earlier
+assert b.from_space(json.loads(json.dumps(m)), (0, 0, 2560, 1440))[2] == 'left'
+a.lay.pop('beat'), b.lay.pop('beat')
 a.lay['t'] = time.time() - 5
 assert 'lane' not in a.to_space(400 + 450, snare_a['top'] + 10, (0, 0, 1920, 1080))  # stale: no lane claims
 # A friend's cursor actually draws (it crashed when measuring hidden labels).

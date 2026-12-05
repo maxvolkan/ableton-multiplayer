@@ -40,8 +40,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 10  # must match VERSION in the Remote Script
-APP_VERSION = 19    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 11  # must match VERSION in the Remote Script
+APP_VERSION = 20    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -1281,6 +1281,9 @@ class App:
                 hd = L.get('heads')
                 if px < tl[2]:
                     m['xf'] = (px - tl[0]) / (tl[2] - tl[0])
+                    if L.get('beat'):  # the beat under the cursor: right at any zoom and scroll
+                        x0, b0, ppb = L['beat']
+                        m['xb'] = b0 + (px - x0) / ppb
                 elif hd and px < hd[2]:  # track name column (its width differs per computer)
                     m['xh'] = (px - hd[0]) / max(hd[2] - hd[0], 1)
                 else:      # mixer strip on the right: measured from the right edge
@@ -1314,13 +1317,20 @@ class App:
                 if ln:
                     y = ln['top'] + (m['fy'] * ln['h'] if 'fy' in m else min(m.get('ly', 0) * sc, ln['h'] - 1))
                     hd = L.get('heads')
-                    if 'xf' in m:
+                    edge = None
+                    if 'xb' in m and L.get('beat'):
+                        x0, b0, ppb = L['beat']
+                        x = x0 + (m['xb'] - b0) * ppb
+                        if x < tl[0]:
+                            x, edge = tl[0] + 4, 'left'
+                        elif x > tl[2] - 4:
+                            x, edge = tl[2] - 4, 'right'
+                    elif 'xf' in m:
                         x = tl[0] + m['xf'] * (tl[2] - tl[0])
                     elif 'xh' in m and hd:
                         x = hd[0] + m['xh'] * (hd[2] - hd[0])
                     else:
                         x = arr[2] - m.get('xr', 0) * sc
-                    edge = None
                     if not ln['pinned']:
                         top, bottom = tl[1] + 14, L['pinned_top'] - 14
                         if y < top:
@@ -1527,7 +1537,12 @@ class App:
 
         # arrow: squishes while pressed, goes grey when idle
         s = 0.82 if c['down'] else 1.0
-        if c['edge']:  # their track is above/below what I can see: a fat arrow on the edge pointing at it
+        if c['edge'] in ('left', 'right'):  # they're earlier/later in the song than I'm looking
+            d = -1 if c['edge'] == 'left' else 1
+            b = 2 * math.sin(now * 5)
+            cv.coords('edge', TIPX - 6 * d + b * d, TIPY - 10, TIPX - 6 * d + b * d, TIPY + 10, TIPX + 8 * d + b * d, TIPY)
+            cv.coords('arrow', *[0] * len(ARROW))
+        elif c['edge']:  # their track is above/below what I can see: a fat arrow on the edge pointing at it
             d = -1 if c['edge'] == 'up' else 1
             b = 2 * math.sin(now * 5)
             cv.coords('edge', TIPX - 10, TIPY - 6 * d + b * d, TIPX + 10, TIPY - 6 * d + b * d, TIPX, TIPY + 8 * d + b * d)
@@ -1547,7 +1562,7 @@ class App:
         lx = min(max(c['lx'] - ox, 4), CW - 260)
         ly = min(max(c['ly'] - oy, 4), CH - 70)
         cv.coords('lead', TIPX + 7, TIPY + 12, lx, ly + 8)
-        where = {'up': '  ↑ ABOVE', 'down': '  ↓ BELOW'}.get(c['edge'], '')
+        where = {'up': '  ↑ ABOVE', 'down': '  ↓ BELOW', 'left': '  ← EARLIER', 'right': '  LATER →'}.get(c['edge'], '')
         cv.itemconfig('tag', text=name.upper() + (where or ('  IDLE' if idle else ('  DRAG' if c['drag'] else ''))))
         cv.coords('tag', lx + 5, ly + 2)
         x1, y1, x2, y2 = cv.bbox('tag') or (0, 0, 0, 0)

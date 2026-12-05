@@ -276,5 +276,12 @@ B._apply({'ops': [{'op': 'dev+', 't': 't1', 'i': 0, 'kind': 'plugin', 'plugin': 
 assert b_bass.devices[0].class_display_name == 'Instrument Rack' and b_bass.devices[0].name == 'Serum (not installed)'
 assert any('not installed here' in str(m.get('failed', '')) for m in told), told
 assert B._skip_prefixes(set()) == ['t1.d0.'], B._skip_prefixes(set())
+# 11. track- only deletes the track the friend deleted (by name), wherever it sits now
+sb = B.song()
+n0 = [t.name for t in sb.tracks]
+B._apply({'ops': [{'op': 'track-', 'i': 0, 'name': 'Nope'}]})
+assert [t.name for t in sb.tracks] == n0  # not there: nothing deleted
+B._apply({'ops': [{'op': 'track-', 'i': 0, 'name': n0[1]}]})
+assert [t.name for t in sb.tracks] == [n0[0]] + n0[2:], [t.name for t in sb.tracks]
 print(song_shape(B.song()))
 print('ok')

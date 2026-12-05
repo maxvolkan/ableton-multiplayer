@@ -13,7 +13,32 @@ def norm(name):
     return re.sub(r'^([A-L])-(?=-)', '', name)
 
 
-def _finish(win, panes, arr, tl, items, heads=None, devs=()):
+def beats(label):
+    """'17, Arrangement Loop End' / '5.3.2, ...' -> beats from the song start.
+    ponytail: assumes 4/4; a set with other time signatures lands a little off left/right."""
+    pos = [float(x) for x in label.split(',')[0].strip().split('.')] + [1.0, 1.0]
+    return (pos[0] - 1) * 4 + (pos[1] - 1) + (pos[2] - 1) / 4
+
+
+def brace(kids):
+    """Loop brace markers [(name, rect)] -> (x, beat, px per beat): which beat sits where, at any zoom/scroll."""
+    pts = {}
+    for name, r in kids:
+        for end in ('Loop Start', 'Loop End'):
+            if name.endswith(end) and r:
+                try:  # the handles sit inside the brace: start's left edge and end's right edge are the bar lines
+                    pts[end] = (r[0] if end == 'Loop Start' else r[2], beats(name))
+                except ValueError:
+                    pass
+    if len(pts) < 2:
+        return None
+    (x0, b0), (x1, b1) = pts['Loop Start'], pts['Loop End']
+    if b1 <= b0 or x1 <= x0:
+        return None
+    return x0, b0, (x1 - x0) / (b1 - b0)
+
+
+def _finish(win, panes, arr, tl, items, heads=None, devs=(), beat=None):
     """items: [(path, top, h, depth)] in track order. panes: {name: rect} of the window's main areas."""
     if not win:
         return None
@@ -37,7 +62,7 @@ def _finish(win, panes, arr, tl, items, heads=None, devs=()):
     control = panes.get('Control')
     return {'win': win, 'scale': (control[3] - control[1]) / BASE_CONTROL_H if control else 1.0,
             'arr': arr, 'tl': tl, 'heads': heads, 'lanes': lanes, 'pinned_top': pinned_top, 'panes': panes,
-            'devs': list(devs)}  # devices in the bottom panel, left to right: [name, rect]
+            'devs': list(devs), 'beat': beat}  # devices in the bottom panel, left to right: [name, rect]
 
 
 if sys.platform == 'win32':
@@ -77,6 +102,7 @@ if sys.platform == 'win32':
         root = _cache(_uia.ElementFromHandle(hwnd), CHILDREN)
         arr = tl = heads = None
         items, panes, strips, devs = [], {}, [], []
+        beat = None
         for el in _kids(root):
             name = el.CachedName
             panes[name] = _rect(el)
@@ -90,6 +116,8 @@ if sys.platform == 'win32':
                     sname = sub.CachedName
                     if sname.startswith('Timeline'):
                         tl = _rect(sub)
+                    elif sname == 'Loop Brace':
+                        beat = brace([(k.CachedName, _rect(k)) for k in _kids(_cache(sub, CHILDREN))])
                     elif sub.CachedControlType == UIA.UIA_GroupControlTypeId and sname not in (
                             'Arrangement Controls', 'Loop Brace'):
                         r = _rect(sub)  # a track's mixer strip: same top/height as its lane
@@ -106,7 +134,7 @@ if sys.platform == 'win32':
                         walk(_cache(sub, SUBTREE), (), 0)
         if len(strips) > len(items):  # Live sometimes stops listing track headers after the first group
             items = strips
-        return _finish(_rect(root), panes, arr, tl, items, heads, devs)
+        return _finish(_rect(root), panes, arr, tl, items, heads, devs, beat)
 
 elif sys.platform == 'darwin':
     # ponytail: written against Live 12's Windows tree; the Mac (VoiceOver) tree is assumed to use the same names.
@@ -167,7 +195,7 @@ elif sys.platform == 'darwin':
             level = nxt
             if not level or budget <= 0:
                 break
-        tl = heads = None
+        tl = heads = beat = None
         if arr_el is not None:
             level = _kids(arr_el)
             for _ in range(3):
@@ -178,6 +206,8 @@ elif sys.platform == 'darwin':
                         heads = el
                     elif n.startswith('Timeline'):
                         tl = el
+                    elif n == 'Loop Brace':
+                        beat = brace([(_name(k), _rect(k)) for k in _kids(el)])
                     elif not n:  # only unnamed wrappers; named things are per-track mixer strips
                         nxt.extend(_kids(el))
                 if heads is not None:
@@ -206,7 +236,7 @@ elif sys.platform == 'darwin':
             n, r = _name(d), _rect(d)
             if n and r and r[3] - r[1] > 40:  # device boxes, not the panel's small buttons
                 devs.append([n, r])
-        return _finish(_rect(win), panes, panes.get('Arrangement'), tl and _rect(tl), items, hr or None, devs)
+        return _finish(_rect(win), panes, panes.get('Arrangement'), tl and _rect(tl), items, hr or None, devs, beat)
 
 else:
     def read(_):

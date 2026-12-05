@@ -12,7 +12,7 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 10  # app tells the user to restart Ableton when this doesn't match
+VERSION = 11  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 NOT_HERE = ' (not installed)'  # placeholder rack standing in for a friend's plugin we don't have
@@ -146,6 +146,7 @@ class Multiplayer(ControlSurface):
         self._out = set()     # keys touched since last tick
         self._ops = []
         self._snap = None
+        self._tnames = {}
         self._dirty = True
         self._started = False
         self._plugins = None  # name -> browser item, filled on first use
@@ -475,7 +476,7 @@ class Multiplayer(ControlSurface):
             else:
                 if old_t != new_t:
                     gone = [i for i, p in enumerate(old_t) if p not in new_t]
-                    ops += [{'op': 'track-', 'i': i} for i in reversed(gone)]
+                    ops += [{'op': 'track-', 'i': i, 'name': self._tnames.get(old_t[i])} for i in reversed(gone)]
                     for i, p in enumerate(new_t):
                         if p not in old_t:  # new track, and whatever it came with (dragged-in instrument...)
                             ops.append({'op': 'track+', 'i': i, 'midi': tracks[i].has_midi_input})
@@ -504,6 +505,7 @@ class Multiplayer(ControlSurface):
         if not self._snap or self._snap[0] != new_t:
             self._known = {}  # track indexes shifted, old keys mean nothing now
         self._snap = (new_t, new_d)
+        self._tnames = dict((ptr(t), t.name) for t in tracks)
         self._ops += ops
         for k, r in self._reg.items():
             if any(k.startswith(f) for f in fresh):
@@ -652,7 +654,7 @@ class Multiplayer(ControlSurface):
             s.current_song_time = start
             s.record_mode = True
             s.start_playing()
-            b['playing'] = True
+            b['playing'], b['go_t'] = True, time.time()
             self._send({'bounce': 'recording', 'secs': (end - start) * 60.0 / s.tempo, 'n': len(b['new'])})
         step(go)
         self._bounce = b
@@ -672,6 +674,11 @@ class Multiplayer(ControlSurface):
                     t.arm = True
                 self._send({'bounce': 'failed: %s' % e})
             return
+        if not b.get('started'):
+            if s.is_playing:
+                b['started'] = True  # Live starts a beat or so after start_playing(): don't take 'not yet' as 'done'
+            elif time.time() - b['go_t'] < 5:
+                return
         if s.is_playing and s.current_song_time < b['end']:
             return
         s.stop_playing()
@@ -709,7 +716,22 @@ class Multiplayer(ControlSurface):
         if kind == 'track+':
             (s.create_midi_track if op['midi'] else s.create_audio_track)(op['i'])
         elif kind == 'track-':
-            s.delete_track(op['i'])
+            tracks, i, name = list(s.tracks), op['i'], op.get('name')
+            if name is not None and (i >= len(tracks) or tracks[i].name != name):
+                same = [j for j, t in enumerate(tracks) if t.name == name]
+                if len(same) != 1:
+                    return  # not the track they deleted (already gone, or ambiguous): never delete the wrong one
+                i = same[0]
+            try:
+                s.delete_track(i)
+            except RuntimeError:
+                # Live won't delete the selected track in some states: select a neighbour and try once more
+                s.view.selected_track = tracks[i - 1 if i else min(1, len(tracks) - 1)]
+                try:
+                    s.delete_track(i)
+                except RuntimeError:
+                    raise Exception("Ableton wouldn't delete '%s' here. Delete it yourself (right-click > Delete)"
+                                    % tracks[i].name)
         elif kind == 'dev+':
             holder = self._obj(op['t'])
             dk = op.get('kind') or ('plugin' if op.get('plugin') else 'native')
