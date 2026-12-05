@@ -41,7 +41,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 3  # must match VERSION in the Remote Script
-APP_VERSION = 9     # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 10    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -285,6 +285,7 @@ class App:
         self.ab_cache = (0, None, None)
         self.frame_t = time.time()
         self.ab_front = False
+        self.trace = collections.deque(maxlen=300)
         self.ab_text = None
         self.lay = None                  # Ableton layout (layout.read), refreshed by layout_loop
         self.play_sync = tk.BooleanVar(value=bool(self.cfg.get('play_sync', False)))
@@ -458,6 +459,13 @@ class App:
                 pass
             self.send({'t': 'err', 'name': self.me, 'v': APP_VERSION, 'os': platform.system(), 'tb': tb[-3000:]},
                       block=False)
+
+    def dump(self, name, obj):
+        try:
+            with open(os.path.join(APPDIR, name), 'w', encoding='utf-8') as fh:
+                json.dump(obj, fh, default=str)
+        except (OSError, TypeError, ValueError):
+            pass
 
     def drop_play(self, m):
         """Play/stop stays on each computer unless 'Play / stop together' is ticked."""
@@ -700,6 +708,8 @@ class App:
             with open(os.path.join(APPDIR, 'friend_errors.log'), 'a', encoding='utf-8') as fh:
                 fh.write('%s from %s (v%s, %s)\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), m['name'],
                                                          m.get('v'), m.get('os'), m['tb']))
+        elif t == 'lay':
+            self.dump('friend_layout.json', dict(m['L'], os=m.get('os'), got=now))
         elif t == 'vals?':
             mine = getattr(self, 'mine_vals', {})
             self.send({'t': 'vals', 'v': {g: mine.get(g, {}) for g in m['g']}})
@@ -1045,7 +1055,8 @@ class App:
         rect = None
         wins = Quartz.CGWindowListCopyWindowInfo(
             Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements, Quartz.kCGNullWindowID)
-        normal = [w for w in wins if w.get('kCGWindowLayer') == 0]  # front-to-back; skips our floating cursors
+        me = os.getpid()  # our own windows (cursors are always open now) never count as "in front"
+        normal = [w for w in wins if w.get('kCGWindowLayer') == 0 and w.get('kCGWindowOwnerPID') != me]
         pid = None
         if normal and normal[0].get('kCGWindowOwnerName') == 'Live':  # Ableton is the app in front
             pid = normal[0].get('kCGWindowOwnerPID')
@@ -1064,6 +1075,11 @@ class App:
                 lay = layout.read(target) if self.ws and self.ab_front and target else None
                 if lay:
                     lay['t'] = time.time()
+                    if time.time() - getattr(self, 'lay_sent', 0) > 3:  # for debugging alignment from one side
+                        self.lay_sent = time.time()
+                        self.send({'t': 'lay', 'L': lay, 'os': platform.system()}, block=False)
+                        self.dump('my_layout.json', lay)
+                        self.dump('cursor_trace.json', list(self.trace))
                 self.lay = lay
             except Exception:
                 self.lay = None
@@ -1089,9 +1105,12 @@ class App:
                     m['ly'] = (py - ln['top']) / sc
                 else:      # track lanes can be resized differently on each side: use the fraction
                     m['fy'] = (py - ln['top']) / ln['h']
+                hd = L.get('heads')
                 if px < tl[2]:
                     m['xf'] = (px - tl[0]) / (tl[2] - tl[0])
-                else:      # track header / mixer strip on the right: measured from the right edge
+                elif hd and px < hd[2]:  # track name column (its width differs per computer)
+                    m['xh'] = (px - hd[0]) / max(hd[2] - hd[0], 1)
+                else:      # mixer strip on the right: measured from the right edge
                     m['xr'] = (arr[2] - px) / sc
         for name, r in L['panes'].items():  # also sent with a lane: fallback if their side can't find it
             if name not in ('', 'Application') and r[0] <= px < r[2] and r[1] <= py < r[3]:
@@ -1117,7 +1136,13 @@ class App:
                         break
                 if ln:
                     y = ln['top'] + (m['fy'] * ln['h'] if 'fy' in m else min(m.get('ly', 0) * sc, ln['h'] - 1))
-                    x = tl[0] + m['xf'] * (tl[2] - tl[0]) if 'xf' in m else arr[2] - m.get('xr', 0) * sc
+                    hd = L.get('heads')
+                    if 'xf' in m:
+                        x = tl[0] + m['xf'] * (tl[2] - tl[0])
+                    elif 'xh' in m and hd:
+                        x = hd[0] + m['xh'] * (hd[2] - hd[0])
+                    else:
+                        x = arr[2] - m.get('xr', 0) * sc
                     edge = None
                     if not ln['pinned']:
                         top, bottom = tl[1] + 14, L['pinned_top'] - 14
@@ -1198,6 +1223,10 @@ class App:
                 self.show_cursor(c, False)
                 continue
             tx, ty, c['edge'] = self.from_space(c['m'], rect)
+            if c['m'] is not c.get('traced'):  # one line per received position
+                c['traced'] = c['m']
+                self.trace.append([round(now, 2), {k: v for k, v in c['m'].items() if k not in ('t', 'name')},
+                                   round(tx), round(ty), c['edge']])
             if c['sx'] is None or not c['shown']:
                 c['sx'], c['sy'] = tx, ty
             c['sx'] += (tx - c['sx']) * ease

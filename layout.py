@@ -36,7 +36,7 @@ def _finish(win, panes, arr, tl, items, heads=None):
     pinned_top = min([ln['top'] for ln in lanes if ln['pinned']] or [tl[3] if tl else 0])
     control = panes.get('Control')
     return {'win': win, 'scale': (control[3] - control[1]) / BASE_CONTROL_H if control else 1.0,
-            'arr': arr, 'tl': tl, 'lanes': lanes, 'pinned_top': pinned_top, 'panes': panes}
+            'arr': arr, 'tl': tl, 'heads': heads, 'lanes': lanes, 'pinned_top': pinned_top, 'panes': panes}
 
 
 if sys.platform == 'win32':
@@ -74,8 +74,8 @@ if sys.platform == 'win32':
             _init()
         CHILDREN, SUBTREE = 3, 7  # TreeScope_Element|Children, TreeScope_Subtree
         root = _cache(_uia.ElementFromHandle(hwnd), CHILDREN)
-        arr = tl = None
-        items, panes = [], {}
+        arr = tl = heads = None
+        items, panes, strips = [], {}, []
         for el in _kids(root):
             name = el.CachedName
             panes[name] = _rect(el)
@@ -85,7 +85,12 @@ if sys.platform == 'win32':
                     sname = sub.CachedName
                     if sname.startswith('Timeline'):
                         tl = _rect(sub)
+                    elif sub.CachedControlType == UIA.UIA_GroupControlTypeId and sname not in (
+                            'Arrangement Controls', 'Loop Brace'):
+                        r = _rect(sub)  # a track's mixer strip: same top/height as its lane
+                        strips.append(((sname,), r[1], r[3] - r[1], 0))
                     elif sname == 'Track Headers':
+                        heads = _rect(sub)
                         def walk(node, path, depth):
                             for it in _kids(node):
                                 if it.CachedControlType == UIA.UIA_TreeItemControlTypeId:
@@ -94,7 +99,9 @@ if sys.platform == 'win32':
                                     items.append((p, r[1], r[3] - r[1], depth))
                                     walk(it, p, depth + 1)
                         walk(_cache(sub, SUBTREE), (), 0)
-        return _finish(_rect(root), panes, arr, tl, items)
+        if len(strips) > len(items):  # Live sometimes stops listing track headers after the first group
+            items = strips
+        return _finish(_rect(root), panes, arr, tl, items, heads)
 
 elif sys.platform == 'darwin':
     # ponytail: written against Live 12's Windows tree; the Mac (VoiceOver) tree is assumed to use the same names.
