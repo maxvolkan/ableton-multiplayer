@@ -134,7 +134,7 @@ assert host.mine[0] == joiner.mine[0], (host.mine, joiner.mine)
 # Knobs in a different order (other Live version) hash the same; knobs only one side has are marked benign.
 host.make_digest({'t1.d0.p0': ['Gain', 0.5], 't1.d0.p1': ['L On', 1.0], 't1.d0.p2': ['Fe Loop', 0.3]})
 joiner.make_digest({'t1.d0.p0': ['L On', 1.0], 't1.d0.p1': ['Gain', 0.5]})
-host.theirs = joiner.mine
+wait(lambda: host.theirs and host.theirs[0].get('t1') == joiner.mine[0]['t1'], 'digest reaches host')
 host.explain({'t1': joiner.mine_vals['t1']})
 assert (host.mine[0]['t1'], joiner.mine[0]['t1']) in host.benign, host.benign
 assert host.mine[0]['t1'] != joiner.mine[0]['t1']  # hashes do differ: the benign list is what keeps it quiet
