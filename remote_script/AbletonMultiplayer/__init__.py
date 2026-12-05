@@ -12,9 +12,11 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 7  # app tells the user to restart Ableton when this doesn't match
+VERSION = 8  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
+NOT_HERE = ' (not installed)'  # placeholder rack standing in for a friend's plugin we don't have
+PLACEHOLDER = {1: 'Instrument Rack', 2: 'Audio Effect Rack', 4: 'MIDI Effect Rack'}
 BOUNCE_TAG = ' [bounce]'  # a bounced track is named '<source> [bounce]' and sits right under its source
 
 
@@ -342,7 +344,7 @@ class Multiplayer(ControlSurface):
         """Ops that rebuild device d (and, for racks, all its chains and devices) at k, index i."""
         kind = dev_kind(d)
         ops = [{'op': 'dev+', 't': k, 'i': i, 'kind': kind, 'plugin': kind == 'plugin', 'track': track,
-                'name': d.class_display_name if kind == 'native' else d.name}]
+                'name': d.class_display_name if kind == 'native' else d.name, 'dtype': int(d.type)}]
         if has_chains(d):
             for ci, ch in enumerate(d.chains):
                 ops += self._chain_ops('%s.d%d' % (k, i), ci, ch)
@@ -353,6 +355,24 @@ class Multiplayer(ControlSurface):
         for j, sub in enumerate(ch.devices):
             ops += self._dev_ops('%s.c%d' % (dk, i), j, sub, '')
         return ops
+
+    def _skip_prefixes(self, names):
+        """Key prefixes of plugin devices named in names, and of placeholders, anywhere in the set."""
+        out = []
+
+        def walk(k, holder):
+            for di, d in enumerate(holder.devices):
+                dk = '%s.d%d' % (k, di)
+                if d.name.endswith(NOT_HERE) or (is_plugin(d) and d.name in names):
+                    out.append(dk + '.')
+                elif has_chains(d):
+                    for ci, ch in enumerate(d.chains):
+                        walk('%s.c%d' % (dk, ci), ch)
+        s = self.song()
+        for k, t in [('t%d' % i, t) for i, t in enumerate(s.tracks)] + \
+                [('r%d' % i, t) for i, t in enumerate(s.return_tracks)] + [('m', s.master_track)]:
+            walk(k, t)
+        return out
 
     def _track_name(self, k):
         try:
@@ -373,6 +393,7 @@ class Multiplayer(ControlSurface):
         never for normal playback ticking forward or a loop wrapping around."""
         def put(v):
             self._pos_last = (v, time.time())  # so our own listener doesn't take this as a click and echo it
+            self._pos_quiet = time.time() + 1.0  # and doesn't answer with its own position right after
             if abs(s.current_song_time - v) > 0.05:
                 s.current_song_time = v
 
@@ -380,10 +401,12 @@ class Multiplayer(ControlSurface):
             t, now = s.current_song_time, time.time()
             last, then = getattr(self, '_pos_last', (t, now))
             self._pos_last = (t, now)
+            if now < getattr(self, '_pos_quiet', 0):
+                return  # we just took the friend's position
             if s.is_playing:
                 expect = last + (now - then) * s.tempo / 60.0
-                if abs(t - expect) < 0.5 or (s.loop and abs(t - s.loop_start) < 0.5):
-                    return  # just playing along, or looping
+                if abs(t - expect) < 2.0 or (s.loop and abs(t - s.loop_start) < 1.0):
+                    return  # just playing along (Live's updates are uneven), or looping
             self._out.add('s.pos')
         self._reg['s.pos'] = (lambda: round(s.current_song_time, 3), put,
                               lambda: 'Song › Playhead: bar %d' % (int(s.current_song_time // 4) + 1))
@@ -505,9 +528,14 @@ class Multiplayer(ControlSurface):
         try:
             s = self.song()
             have = self._plugin_items()
-            used = set(d.name for t in list(s.tracks) + list(s.return_tracks) + [s.master_track]
-                       for d in t.devices if is_plugin(d))
-            self._send({'missing': sorted(n for n in used if n not in have)})
+            names = set()
+            for t in list(s.tracks) + list(s.return_tracks) + [s.master_track]:
+                for d in all_devices(t):
+                    if d.name.endswith(NOT_HERE):
+                        names.add(d.name[:-len(NOT_HERE)])
+                    elif is_plugin(d) and d.name not in have:
+                        names.add(d.name)
+            self._send({'missing': sorted(names)})
         except Exception as e:
             self.log_message('AbletonMultiplayer plugin scan failed: %r' % e)
 
@@ -549,7 +577,7 @@ class Multiplayer(ControlSurface):
     # ---------- bounce: record tracks whose plugins the friend lacks, as audio, in one real-time pass ----------
     def _missing_here(self, t):
         have = self._plugin_items()
-        return any(is_plugin(d) and d.name not in have for d in all_devices(t))
+        return any(d.name.endswith(NOT_HERE) or (is_plugin(d) and d.name not in have) for d in all_devices(t))
 
     def _candidates(self, names):
         out = []
@@ -648,7 +676,14 @@ class Multiplayer(ControlSurface):
                     return
                 except Exception:
                     pass  # older Live or a chain that can't: fall back to the browser
-            self._load_device(holder, op['name'], op['i'], dk)
+            try:
+                self._load_device(holder, op['name'], op['i'], dk)
+            except Exception:
+                # Not installed here: an empty, renamed rack holds its place so every device after it lines up
+                holder.insert_device(PLACEHOLDER.get(op.get('dtype'), 'Audio Effect Rack'), op['i'])
+                holder.devices[op['i']].name = op['name'] + NOT_HERE
+                self._report_missing()
+                raise Exception('%s is not installed here (a placeholder holds its spot)' % op['name'])
         elif kind == 'dev-':
             self._obj(op['t']).delete_device(op['i'])
         elif kind == 'chain+':
@@ -677,7 +712,10 @@ class Multiplayer(ControlSurface):
         if msg.get('full'):
             push = msg['full'] == 'push'
             vals, info = {}, {}
+            skip = self._skip_prefixes(set(msg.get('skip', []))) if not push else ()
             for k, (g, _, d) in self._reg.items():
+                if any(k.startswith(p) for p in skip):
+                    continue
                 try:
                     vals[k] = g()
                     if push:
@@ -692,7 +730,7 @@ class Multiplayer(ControlSurface):
                 self._op(op)
             except Exception as e:
                 self.log_message('AbletonMultiplayer op %r failed: %r' % (op, e))
-                self._send({'failed': '%s: %s' % (op.get('name', op['op']), e)})
+                self._send({'failed': '%s: %s' % (op.get('name', op['op']), e), 'op': op})
         if msg.get('ops'):
             self._rebuild(False)
         vals = msg.get('set', {})
@@ -707,6 +745,9 @@ class Multiplayer(ControlSurface):
                     self._known[k] = r[0]()
                 except Exception as e:
                     self.log_message('AbletonMultiplayer set %s failed: %r' % (k, e))
+                    if k not in getattr(self, '_told', set()):
+                        self._told = getattr(self, '_told', set()) | {k}
+                        self._send({'failed': 'set %s: %s' % (k, e)})
             if batch is first and any(k.endswith('.smp') for k in first):
                 self._rebuild(False)  # Simpler mode may have swapped its knobs; keys must point at the new ones
 

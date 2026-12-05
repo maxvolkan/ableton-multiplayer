@@ -40,8 +40,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 7  # must match VERSION in the Remote Script
-APP_VERSION = 16    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 8  # must match VERSION in the Remote Script
+APP_VERSION = 17    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -453,6 +453,8 @@ class App:
     def report(self, e):
         """An error: once on screen, every time into errors.log, and to the friend's friend_errors.log."""
         import traceback
+        if 'application has been destroyed' in str(e):
+            return  # just closing the app
         tb = traceback.format_exc()
         print(tb)
         key = tb.strip().splitlines()[-2:]
@@ -1053,7 +1055,21 @@ class App:
         if 'bounce' in m:
             return self.ui(self.bounce_state, m)
         if 'failed' in m:
-            return self.log("Couldn't copy a change from your friend: " + m['failed'])
+            text = m['failed']
+            if 'not installed here' in text:
+                self.log('%s added %s. You don\'t have it, so a placeholder holds its spot. They can BOUNCE it for you.'
+                         % (self.peer or 'Your friend', text.split(':')[0]))
+            else:
+                self.log("Couldn't copy a change from your friend: " + text)
+            line = '%s v%d %s Ableton refused: %s %s' % (time.strftime('%Y-%m-%d %H:%M:%S'), APP_VERSION,
+                                                       platform.system(), text, json.dumps(m.get('op')))
+            try:
+                with open(os.path.join(APPDIR, 'errors.log'), 'a', encoding='utf-8') as fh:
+                    fh.write(line + '\n')
+            except OSError:
+                pass
+            return self.send({'t': 'err', 'name': self.me, 'v': APP_VERSION, 'os': platform.system(), 'tb': line},
+                             block=False)
         if m.get('tag') == 'digest':
             return self.make_digest(m['set'])
         if not (self.ws and self.ready and self.projdir):
@@ -1079,7 +1095,7 @@ class App:
     # ---------- are we in sync? ----------
     def check_sync(self):
         if self.ready and self.local and self.ws:
-            self.to_local({'full': 'digest'})
+            self.to_local({'full': 'digest', 'skip': self.missing['You'] + self.missing['Friend']})
         try:
             self.watch_save()
         except OSError:

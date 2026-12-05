@@ -46,7 +46,7 @@ class Device(Obj):
     def __init__(self, cls, display, parent, rack=False):
         super().__init__(class_name=cls, class_display_name=display, name=display, canonical_parent=parent,
                          parameters=[param('Device On', 1.0), param('A'), param('B')], can_have_chains=rack,
-                         chains=[], sample=None)
+                         chains=[], sample=None, type=1 if rack or 'Simpler' in cls else 2)
 
     def insert_chain(self, i):
         self.chains.insert(i, Chain(self))
@@ -255,5 +255,16 @@ assert not A._bounce and not sa.is_playing and not sa.record_mode and sa.metrono
 assert nt.mute and not nt.arm and sent[-1]['bounce'] == 'done', sent[-1]
 A._rebuild(push=True)
 assert 't2.mute' not in A._reg and 't1.mute' not in A._reg and 't0.mute' in A._reg  # pair mutes stay local
+# 10. a plugin B doesn't have: a renamed placeholder rack takes its slot, so later devices still line up
+told = []
+B._send = told.append
+B._plugins = {}
+B._report_missing = lambda: told.append({'missing': 'rescan'})
+b_bass = B.song().tracks[1]
+B._apply({'ops': [{'op': 'dev+', 't': 't1', 'i': 0, 'kind': 'plugin', 'plugin': True, 'name': 'Serum', 'dtype': 1,
+                   'track': 'Bass'}]})
+assert b_bass.devices[0].class_display_name == 'Instrument Rack' and b_bass.devices[0].name == 'Serum (not installed)'
+assert any('not installed here' in str(m.get('failed', '')) for m in told), told
+assert B._skip_prefixes(set()) == ['t1.d0.'], B._skip_prefixes(set())
 print(song_shape(B.song()))
 print('ok')
