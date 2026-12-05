@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -41,7 +42,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 13  # must match VERSION in the Remote Script
-APP_VERSION = 22    # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 23    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -57,6 +58,7 @@ COLORS = [ACC, '#5ad1ff', '#ff6ad5', '#9dff6a']
 KEY = '#010203'                   # transparent colour for cursor windows
 CW, CH, TIPX, TIPY = 560, 230, 150, 70  # cursor window size and where the arrow tip sits in it
 SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+RELEASE = 'https://github.com/maxvolkan/ableton-multiplayer/releases/download/latest/'
 ARROW = [0, 0, 0, 18, 4.6, 13.8, 7.8, 20.6, 10.6, 19.4, 7.6, 12.8, 13.4, 12.8]
 
 try:
@@ -173,6 +175,25 @@ def walk(obj, fn):
     return fn(obj) if isinstance(obj, str) else obj
 
 
+_hashes = {}
+
+
+def file_hash(path):
+    """sha1 of a file, cached by size and modified time; None if it isn't there."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (os.path.normpath(path), st.st_size, st.st_mtime)
+    if key not in _hashes:
+        h = hashlib.sha1()
+        with open(path, 'rb') as fh:
+            for block in iter(lambda: fh.read(1 << 20), b''):
+                h.update(block)
+        _hashes[key] = h.hexdigest()
+    return _hashes[key]
+
+
 def open_file(path):
     if WIN:
         os.startfile(path)
@@ -276,6 +297,8 @@ class App:
         self.done_files = set()          # joiner: files fully received
         self.pending_proj = None         # joiner: 'open the project' message, waiting for the last file
         self.peer_files = set()          # host: files the friend already has (they tell us)
+        self.have_evt = threading.Event()  # host: friend answered which offered files they already have
+        self.alias = {}                  # joiner: rel -> other local name, when Ableton holds the real one open
         self.again = False               # host: friend reconnected mid-transfer, do another pass for the gaps
         self.tunnel = None
         self.mine = self.theirs = None   # (digest, names) of each side's set
@@ -314,9 +337,51 @@ class App:
         if msg:
             self.log(msg)
         self._bg(self.local_server)
+        if getattr(sys, 'frozen', False) and not os.environ.get('AMP_LOCAL'):
+            self._bg(self.self_update)
         self.root.protocol('WM_DELETE_WINDOW', self.quit)
         root.after(16, self.tick)
         root.after(4000, self.check_sync)
+
+    # ---------- updates: the built app replaces itself with the newest GitHub build at startup ----------
+    def self_update(self):
+        exe = sys.executable
+        if WIN:
+            try:
+                os.remove(exe + '.old')  # left over from the last update
+            except OSError:
+                pass
+        plat = 'win' if WIN else 'mac'
+        try:
+            with urllib.request.urlopen(RELEASE + 'version-%s.txt' % plat, timeout=10, context=SSL_CTX) as r:
+                newest = int(r.read().decode().strip())
+        except Exception:
+            return  # offline or GitHub down: run this version
+        tried = os.path.join(APPDIR, 'update_tried.txt')
+        if newest <= APP_VERSION or (os.path.isfile(tried) and open(tried).read() == str(newest)):
+            return  # current, or that update already failed once: don't loop
+        open(tried, 'w').write(str(newest))
+        app_dir = os.path.abspath(os.path.join(exe, '..', '..', '..'))  # Mac: .../Ableton Multiplayer.app
+        if not WIN and '/AppTranslocation/' in app_dir:
+            return self.say('v%d is out. To update automatically, drag Ableton Multiplayer into Applications '
+                            'and open it from there.' % newest)
+        self.say('Updating to v%d...' % newest)
+        try:
+            if WIN:
+                download(RELEASE + 'Ableton.Multiplayer.exe', exe + '.new')
+                os.replace(exe, exe + '.old')  # Windows lets a running exe be renamed, not overwritten
+                os.replace(exe + '.new', exe)
+                subprocess.Popen([exe])
+            else:
+                tmp = tempfile.mkdtemp()
+                download(RELEASE + 'Ableton-Multiplayer-mac.zip', os.path.join(tmp, 'a.zip'))
+                subprocess.run(['ditto', '-x', '-k', os.path.join(tmp, 'a.zip'), tmp], check=True)
+                shutil.rmtree(app_dir)
+                shutil.move(os.path.join(tmp, 'Ableton Multiplayer.app'), app_dir)
+                subprocess.Popen(['open', '-n', app_dir])
+        except Exception as e:
+            return self.say('Could not update to v%d (%s). This version still works.' % (newest, e))
+        os._exit(0)
 
     # ---------- window ----------
     def _ui(self):
@@ -671,8 +736,8 @@ class App:
         if t in ('hello', 'hi'):
             self.log('%s is here (v%s).' % (m['name'], m.get('v', '?')))
             if m.get('v') != APP_VERSION:
-                self.say('%s has v%s, you have v%d. Both need the newest version: Windows runs build.bat, '
-                         'Mac reopens run_mac.command.' % (m['name'], m.get('v', '?'), APP_VERSION))
+                self.say('%s has v%s, you have v%d. Both need the newest: close and reopen '
+                         'the app (it updates itself).' % (m['name'], m.get('v', '?'), APP_VERSION))
             if t == 'hello':
                 self.hello('hi')
             if self.role == 'host':
@@ -708,6 +773,18 @@ class App:
             self.recv_total, self.recv_done, self.recv_t0 = m['total'], 0, now
             self.say('Downloading the project from %s (%d MB)...' % (m['from'], m['total'] // 1_000_000))
             self.ui(self.prog.pack, fill='x', pady=6, after=self.say_lbl)
+        elif t == 'offer':
+            self.projdir = os.path.join(APPDIR, 'Sessions', safe_rel(m['name']))
+            have = [r for r, h in m['files'].items()
+                    if file_hash(os.path.join(self.projdir, safe_rel(r))) == h]
+            for r in have:  # already on disk from an earlier session: no need to download it again
+                self.done_files.add(r)
+                self.shared.add(r)
+                self.rels[os.path.normpath(os.path.join(self.projdir, safe_rel(r)))] = r
+            self.send({'t': 'have', 'files': have})
+        elif t == 'have' and self.role == 'host':
+            self.peer_files |= set(m['files'])
+            self.have_evt.set()
         elif t == 'file':
             self.receive_chunk(m, now)
         elif t == 'got' and self.role == 'host':
@@ -759,7 +836,9 @@ class App:
 
     def receive_chunk(self, m, now):
         rel = m['rel']
-        path = os.path.join(self.projdir, safe_rel(rel))
+        if not self.projdir:
+            return  # a sample sent before we have the project: the project download brings it
+        path = self.alias.get(rel) or os.path.join(self.projdir, safe_rel(rel))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         data = m['data'] if isinstance(m['data'], bytes) else base64.b64decode(m['data'])
         if m['i'] == 0:
@@ -769,8 +848,13 @@ class App:
             with open(path, 'r+b' if os.path.exists(path) and m['i'] else 'wb') as fh:
                 fh.seek(m['i'] * CHUNK)  # at its own offset, so a gap from a dropped connection can't shift data
                 fh.write(data)
-        except PermissionError:
-            return self.log('Could not update %s (Ableton is using it).' % rel)
+        except PermissionError:  # Ableton has the old file open: save the new one next to it
+            if m['i']:
+                return self.log('Could not update %s (Ableton is using it).' % rel)
+            base, ext = os.path.splitext(path)
+            path = self.alias[rel] = '%s %s%s' % (base, time.strftime('%Y%m%d-%H%M%S'), ext)
+            with open(path, 'wb') as fh:
+                fh.write(data)
         got.add(m['i'])
         self.recv_done += len(data)
         if self.recv_total and now - self.recv_shown > 0.5:
@@ -858,6 +942,10 @@ class App:
             if p and os.path.isfile(p):
                 files[os.path.normpath(p)] = remap[raw] = self.rel_for(p)
         files[self.als] = os.path.basename(self.als)
+        self.have_evt.clear()  # ask what they already have from an earlier session, so only what's new is sent
+        self.send({'t': 'offer', 'name': os.path.basename(self.projdir),
+                   'files': {r: file_hash(p) for p, r in files.items() if p != self.als}})
+        self.have_evt.wait(15)  # an older friend app never answers: then send everything
         todo = {p: r for p, r in files.items() if r not in self.peer_files}
         total = sum(os.path.getsize(f) for f in todo)
         self.send({'t': 'begin', 'name': os.path.basename(self.projdir), 'total': total, 'from': self.me})
@@ -977,7 +1065,7 @@ class App:
             raise ValueError('not an .als')
         xml = gzip.open(als).read().decode('utf-8')
         for raw, rel in m['map'].items():  # point sample paths at our downloaded copies
-            local = os.path.join(self.projdir, safe_rel(rel)).replace('\\', '/')
+            local = (self.alias.get(rel) or os.path.join(self.projdir, safe_rel(rel))).replace('\\', '/')
             xml = xml.replace('<Path Value="%s"' % raw, '<Path Value="%s"' % html.escape(local))
         with gzip.open(als, 'wb') as fh:
             fh.write(xml.encode('utf-8'))

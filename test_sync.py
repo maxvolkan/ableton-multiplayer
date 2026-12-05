@@ -219,4 +219,23 @@ assert host.comparable('t1.d0.p1', 0.30000001) == host.comparable('t1.d0.p1', 0.
 
 m = a.to_space(100, 300, (0, 0, 1920, 1080))  # in the browser: offset in UI units
 assert m['pane'] == 'Browser' and b.from_space(m, (0, 0, 2560, 1440))[:2] == (150, 80 + 220 * 1.5)
+# Rejoin after an app restart: files already on disk are not downloaded again; only the set itself is.
+app.APPDIR = os.path.join(tmp, 'joindir')
+j2 = app.App(root)
+got, real2 = [], j2.receive_chunk
+j2.receive_chunk = lambda m, now: (got.append(m['rel']), real2(m, now))
+opened.clear()
+j2.code_e.insert(0, 'ws://127.0.0.1:%d/s' % app.RELAY_PORT)
+j2.start_join()
+wait(lambda: opened, 'rejoin opens the project')
+assert got and not any('kick' in r for r in got), got
+assert open(got_kick, 'rb').read() == open(kick, 'rb').read()
+# A file Ableton holds open can't be overwritten: the new one lands next to it, and the set points there.
+j2.projdir = os.path.join(tmp, 'locked')
+os.makedirs(os.path.join(j2.projdir, 'Samples', 'x.wav'))  # a folder: opening it to write fails like a locked file
+j2.receive_chunk({'rel': 'Samples/x.wav', 'i': 0, 'n': 1, 'data': b'abc'}, time.time())
+assert 'Samples/x.wav' in j2.done_files and open(j2.alias['Samples/x.wav'], 'rb').read() == b'abc', j2.alias
+# A sample that arrives before we know the project folder is dropped (the project download brings it), not a crash.
+j2.projdir = None
+j2.receive_chunk({'rel': 'Samples/y.wav', 'i': 0, 'n': 1, 'data': b'abc'}, time.time())
 print('ok')

@@ -32,3 +32,10 @@ jobs:
           files: |
             dist/Ableton Multiplayer.exe
             dist/Ableton-Multiplayer-mac.zip
+      # Published only after the app above is up, so an app never sees a version it can't download yet.
+      - shell: bash
+        run: grep -oE '^APP_VERSION = [0-9]+' app.py | grep -oE '[0-9]+' > version-${{ runner.os == 'Windows' && 'win' || 'mac' }}.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          files: version-*.txt
