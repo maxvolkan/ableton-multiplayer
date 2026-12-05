@@ -41,7 +41,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 3  # must match VERSION in the Remote Script
-APP_VERSION = 10    # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 11    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -467,6 +467,14 @@ class App:
         except (OSError, TypeError, ValueError):
             pass
 
+    @staticmethod
+    def return_names(vals):
+        """Send/apply return names without Live's letter ('A-Reverb' -> 'Reverb'); Live adds the letter back.
+        ponytail: a return the user really named like 'B-Side' loses its 'B-' too."""
+        for k in list(vals):
+            if re.match(r'^r\d+\.name$', k) and isinstance(vals[k], str):
+                vals[k] = re.sub(r'^([A-L]-)+', '', vals[k]) or vals[k]
+
     def drop_play(self, m):
         """Play/stop stays on each computer unless 'Play / stop together' is ticked."""
         if not self.cfg.get('play_sync'):  # plain dict: read from network threads, tk vars can't be
@@ -689,6 +697,7 @@ class App:
             self.check_proj()
         elif t == 'live':
             self.drop_play(m)
+            self.return_names(m['set'])
             c = self.cursor(m['name'])
             sel = m['set'].pop('v.sel', None)
             if sel:
@@ -905,6 +914,8 @@ class App:
             self.local = None
 
     def from_ableton(self, m):
+        if isinstance(m.get('set'), dict) and m.get('tag') != 'digest':
+            self.return_names(m['set'])
         if 'hello' in m:
             self.script_ver = m['hello']
             return
@@ -946,6 +957,8 @@ class App:
         """A value as both sides can agree on it: our sample names, rounded numbers, and no audio clip
         lengths (a clip the other side creates gets the sample's own length; that can't be set)."""
         v = walk(v, self.path_key)
+        if re.match(r'^r\d+\.name$', k) and isinstance(v, str):
+            v = re.sub(r'^([A-L]-)+', '', v)
         if k.endswith('.arr') and isinstance(v, list):
             v = [[c[0], None if c[2] else c[1]] + c[2:] for c in v]
         elif re.search(r'\.c\d+$', k) and isinstance(v, list) and v[1]:
@@ -991,6 +1004,8 @@ class App:
 
     def explain(self, theirs):
         mine = getattr(self, 'mine_vals', {})
+        self.dump('sync_diff.json', {g: {k: [mine.get(g, {}).get(k), tv.get(k)] for k in set(mine.get(g, {})) | set(tv)
+                                         if mine.get(g, {}).get(k) != tv.get(k)} for g, tv in theirs.items()})
         names = self.mine[1] if self.mine else {}
         for g, tv in theirs.items():
             mv = mine.get(g, {})
@@ -1271,11 +1286,29 @@ class App:
         cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline=BG, width=1.5, tags='edge')
         cv.itemconfigure('all', state='hidden')
         c.update(win=w, canvas=cv, color=color, lx=None, ly=None, trail=collections.deque(maxlen=14))
+        if Quartz:
+            self.mac_float(w)
         if WIN:  # clicks go straight through to Ableton
             w.update_idletasks()
             hwnd = user32.GetParent(w.winfo_id())
             # layered | click-through | never activated | no taskbar button
             user32.SetWindowLongW(hwnd, -20, user32.GetWindowLongW(hwnd, -20) | 0x80000 | 0x20 | 0x08000000 | 0x80)
+
+    def mac_float(self, w):
+        """Tk's topmost only holds while our app is active; once you click into Ableton the cursor slid behind it."""
+        try:
+            from AppKit import NSApplication
+            tag = 'amp-cursor-%d' % id(w)
+            w.title(tag)
+            w.update_idletasks()
+            for nw in NSApplication.sharedApplication().windows():
+                if nw.title() == tag:
+                    nw.setLevel_(25)                  # status-bar level: above normal and floating windows
+                    nw.setHidesOnDeactivate_(False)
+                    nw.setIgnoresMouseEvents_(True)   # clicks go to Ableton
+                    nw.setCollectionBehavior_((1 << 0) | (1 << 4) | (1 << 8))  # all spaces, stationary, full screen
+        except Exception as e:
+            self.log('Cursor window setup: %r' % e)
 
     def draw_cursor(self, name, c, now, dt, sx, sy):
         cv = c['canvas']
