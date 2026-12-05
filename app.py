@@ -42,7 +42,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 13  # must match VERSION in the Remote Script
-APP_VERSION = 23    # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 24    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -784,6 +784,7 @@ class App:
             self.send({'t': 'have', 'files': have})
         elif t == 'have' and self.role == 'host':
             self.peer_files |= set(m['files'])
+            self.shared |= set(m['files'])  # live sync mustn't send these again either
             self.have_evt.set()
         elif t == 'file':
             self.receive_chunk(m, now)
@@ -859,7 +860,7 @@ class App:
         self.recv_done += len(data)
         if self.recv_total and now - self.recv_shown > 0.5:
             self.recv_shown = now
-            mb, total = self.recv_done / 1e6, self.recv_total / 1e6
+            mb, total = self.recv_done / 1e6, max(self.recv_total, self.recv_done) / 1e6
             rate = mb / max(now - self.recv_t0, 0.1)
             left = (total - mb) / rate if rate else 0
             self.ui(self.prog.config, value=100 * self.recv_done / self.recv_total)

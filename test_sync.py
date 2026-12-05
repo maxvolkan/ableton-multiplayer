@@ -230,6 +230,8 @@ j2.start_join()
 wait(lambda: opened, 'rejoin opens the project')
 assert got and not any('kick' in r for r in got), got
 assert open(got_kick, 'rb').read() == open(kick, 'rb').read()
+host.on_remote({'t': 'have', 'files': ['Samples/old.wav']})  # ...and live sync doesn't resend what they have
+assert 'Samples/old.wav' in host.shared
 # A file Ableton holds open can't be overwritten: the new one lands next to it, and the set points there.
 j2.projdir = os.path.join(tmp, 'locked')
 os.makedirs(os.path.join(j2.projdir, 'Samples', 'x.wav'))  # a folder: opening it to write fails like a locked file
