@@ -12,9 +12,10 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 6  # app tells the user to restart Ableton when this doesn't match
+VERSION = 7  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
+BOUNCE_TAG = ' [bounce]'  # a bounced track is named '<source> [bounce]' and sits right under its source
 
 
 def create_instance(c_instance):
@@ -91,6 +92,11 @@ def caps():
         c = getattr(getattr(Live, mod, None), name, None)
         for n in names:
             out['%s.%s' % (name, n)] = bool(c is not None and hasattr(c, n))
+    for mod, name in (('Track', 'Track'), ('Clip', 'Clip'), ('DeviceParameter', 'DeviceParameter'),
+                      ('Song', 'Song'), ('Clip', 'AutomationEnvelope')):
+        c = getattr(getattr(Live, mod, None), name, None)
+        out['api.' + name] = sorted(n for n in dir(c) if any(w in n.lower() for w in (
+            'autom', 'envel', 'freez', 'bounce', 'flatten', 'event', 'step'))) if c is not None else None
     return out
 
 
@@ -142,6 +148,12 @@ class Multiplayer(ControlSurface):
         self._started = False
         self._plugins = None  # name -> browser item, filled on first use
         self._psig = {}       # device -> its knob names, to notice when the knob list changes
+        self._bounce = None   # a bounce in progress
+        self._bounce_srcs = set()
+        self._paired = set()  # bounce tracks whose mutes we've set up here
+        self._held = set()    # arrangement keys held back while a bounce records (files still being written)
+        self._flush_at = 0
+        self._n = 0
         self._reknob = []     # key prefixes of devices whose knob list just changed
         self.log_message('AbletonMultiplayer loaded')
 
@@ -172,6 +184,8 @@ class Multiplayer(ControlSurface):
         where = (lambda: 'Main') if k == 'm' else (lambda: t.name)
         if k != 'm':
             for attr in ('mute', 'solo', 'name'):
+                if attr == 'mute' and k[0] == 't' and (t.name.endswith(BOUNCE_TAG) or t.name in self._bounce_srcs):
+                    continue  # bounced track or its source: each computer mutes the one it can't/needn't play
                 self._prop('%s.%s' % (k, attr), t, attr, where, attr.title())
         mx = t.mixer_device
         self._param(k + '.vol', mx.volume, where)
@@ -413,6 +427,7 @@ class Multiplayer(ControlSurface):
 
         tracks = list(s.tracks)
         all_t = tracks + list(s.return_tracks) + [s.master_track]
+        self._bounce_srcs = set(t.name[:-len(BOUNCE_TAG)] for t in tracks if t.name.endswith(BOUNCE_TAG))
         keys = (['t%d' % i for i in range(len(tracks))] +
                 ['r%d' % i for i in range(len(s.return_tracks))] + ['m'])
         for k, t in zip(keys, all_t):
@@ -531,6 +546,91 @@ class Multiplayer(ControlSurface):
         if ptr(new[0]) not in here or here.index(ptr(new[0])) != i:
             s.move_device(new[0], holder, i)  # loads land on the track; put it in the right rack chain/slot
 
+    # ---------- bounce: record tracks whose plugins the friend lacks, as audio, in one real-time pass ----------
+    def _missing_here(self, t):
+        have = self._plugin_items()
+        return any(is_plugin(d) and d.name not in have for d in all_devices(t))
+
+    def _candidates(self, names):
+        out = []
+        tracks = list(self.song().tracks)
+        for i, t in enumerate(tracks):
+            if t.name.endswith(BOUNCE_TAG) or t.is_foldable:
+                continue
+            if i + 1 < len(tracks) and tracks[i + 1].name == t.name + BOUNCE_TAG:
+                continue  # already bounced
+            used = sorted(set(d.name for d in all_devices(t) if is_plugin(d) and d.name in names))
+            if used:
+                out.append([i, t.name, used])
+        self._send({'candidates': out})
+
+    def _start_bounce(self, req):
+        s = self.song()
+        if self._bounce:
+            raise Exception('a bounce is already running')
+        if req.get('range') == 'loop':
+            start, end = s.loop_start, s.loop_start + s.loop_length
+        else:
+            start, end = 0.0, max(getattr(s, 'last_event_time', 0.0), 4.0)
+        b = {'loop': s.loop, 'metronome': s.metronome, 'pos': s.current_song_time, 'end': end, 'new': [],
+             'armed': [t for t in s.tracks if t.can_be_armed and t.arm]}
+        for t in b['armed']:
+            t.arm = False  # only the bounce tracks may record
+        for i in sorted(req['tracks'], reverse=True):  # bottom-up, so earlier indexes don't shift
+            src = s.tracks[i]
+            s.create_audio_track(i + 1)
+            nt = s.tracks[i + 1]
+            nt.name = src.name + BOUNCE_TAG
+            nt.input_routing_type = next(r for r in nt.available_input_routing_types if r.display_name == src.name)
+            for want in ('Post Mixer', 'Post FX'):
+                ch = next((c for c in nt.available_input_routing_channels if c.display_name == want), None)
+                if ch is not None:
+                    nt.input_routing_channel = ch
+                    break
+            for a, b_ in zip(nt.mixer_device.sends, src.mixer_device.sends):  # same reverb/delay feeds
+                a.value = b_.value
+            nt.current_monitoring_state = 2  # off: record it, don't play it twice
+            nt.arm = True
+            b['new'].append(nt)
+        s.loop, s.metronome = False, False
+        s.current_song_time = start
+        s.record_mode = True
+        s.start_playing()
+        self._bounce = b
+        self._send({'bounce': 'recording', 'secs': (end - start) * 60.0 / s.tempo, 'n': len(b['new'])})
+
+    def _bounce_tick(self):
+        s, b = self.song(), self._bounce
+        if s.is_playing and s.current_song_time < b['end']:
+            return
+        s.stop_playing()
+        s.record_mode = False
+        s.loop, s.metronome, s.current_song_time = b['loop'], b['metronome'], b['pos']
+        for nt in b['new']:
+            nt.arm = False
+            nt.mute = True  # here the plugin is real; the friend hears the bounce instead
+            self._paired.add(ptr(nt))
+            try:
+                nt.input_routing_type = nt.available_input_routing_types[-1]  # 'No Input' is listed last
+            except Exception:
+                pass
+        for t in b['armed']:
+            t.arm = True
+        self._bounce = None
+        self._flush_at = time.time() + 1.5  # let Live finish writing the recorded files before sending them
+        self._send({'bounce': 'done', 'n': len(b['new'])})
+
+    def _pair_mutes(self):
+        """Friend's side: once a bounce has audio, play it instead of the source whose plugin is missing here."""
+        tracks = list(self.song().tracks)
+        for i, t in enumerate(tracks[1:], 1):
+            src = tracks[i - 1]
+            if ptr(t) in self._paired or t.name != src.name + BOUNCE_TAG or not t.arrangement_clips:
+                continue
+            self._paired.add(ptr(t))
+            if self._missing_here(src):
+                src.mute, t.mute = True, False
+
     # ---------- applying the friend's changes ----------
     def _op(self, op):
         s = self.song()
@@ -566,6 +666,14 @@ class Multiplayer(ControlSurface):
                 raise Exception("Live can't remove rack chains from a script; remove it on both computers")
 
     def _apply(self, msg):
+        if 'candidates' in msg:
+            return self._candidates(msg['candidates'])
+        if 'bounce' in msg:
+            try:
+                self._start_bounce(msg['bounce'])
+            except Exception as e:
+                self._send({'bounce': 'failed: %s' % e})
+            return
         if msg.get('full'):
             push = msg['full'] == 'push'
             vals, info = {}, {}
@@ -672,6 +780,17 @@ class Multiplayer(ControlSurface):
             self._started = True
         for msg in self._io():
             self._apply(msg)
+        if self._bounce:
+            self._bounce_tick()
+        self._n += 1
+        if self._n % 20 == 0:
+            self._pair_mutes()
+        if self._bounce or time.time() < self._flush_at:
+            self._held |= set(k for k in self._out if k.endswith('.arr'))  # files still being recorded
+            self._out -= self._held
+        elif self._held:
+            self._out |= self._held
+            self._held = set()
         vals, info = {}, {}
         for k in self._out:
             r = self._reg.get(k)

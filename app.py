@@ -40,8 +40,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 6  # must match VERSION in the Remote Script
-APP_VERSION = 15    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 7  # must match VERSION in the Remote Script
+APP_VERSION = 16    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -252,6 +252,7 @@ class App:
         self.ws = None
         self.wslock = threading.Lock()
         self.local = None
+        self.conns = []                  # every open connection from a Remote Script
         self.local_t = 0
         self.script_ver = None
         self.llock = threading.Lock()
@@ -288,6 +289,9 @@ class App:
         self.trace = collections.deque(maxlen=300)
         self.ab_text = None
         self.lay = None                  # Ableton layout (layout.read), refreshed by layout_loop
+        self.als_mtime = None            # last seen save time of our set: a new one means "you saved"
+        self.pending_save = None         # friend's save, waiting for LOAD
+        self.bounce_vars = []
         self.play_sync = tk.BooleanVar(value=bool(self.cfg.get('play_sync', False)))
         self._ui()
         if sys.platform == 'darwin':  # give run_mac.command the app icon in Finder (redone each start; git drops it)
@@ -377,6 +381,11 @@ class App:
         self.fix_btn = self.btn(self.sync_row, 'FIX', self.fix_sync)
         self.resend_btn = self.btn(self.sync_row, 'RE-SEND PROJECT', self.resend)
         self.warn_lbl = tk.Label(f, font=(MONO, 9), fg=ACC, bg=BG, wraplength=580, justify='left')
+        self.load_row = tk.Frame(f, bg=BG)
+        self.load_lbl = tk.Label(self.load_row, font=(MONO, 9), fg=ACC, bg=BG, wraplength=380, justify='left')
+        self.load_lbl.pack(side='left')
+        self.btn(self.load_row, 'LOAD THEIR SAVE', self.load_save).pack(side='right')
+        self.bounce_box = tk.Frame(f, bg=BG)
         tk.Checkbutton(f, text='Play / stop / playhead together', variable=self.play_sync, command=self.save_play_sync,
                        font=(MONO, 9), fg=DIM, bg=BG, activebackground=BG, activeforeground=FG,
                        selectcolor=BG, highlightthickness=0, bd=0).pack(side='bottom', anchor='w', pady=(8, 0))
@@ -722,6 +731,10 @@ class App:
             with open(os.path.join(APPDIR, 'friend_errors.log'), 'a', encoding='utf-8') as fh:
                 fh.write('%s from %s (v%s, %s)\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), m['name'],
                                                          m.get('v'), m.get('os'), m['tb']))
+        elif t == 'saved':
+            self.ui(self.show_save, m)
+        elif t == 'note':
+            self.say(m['text'])
         elif t == 'lay':
             self.dump('friend_layout.json', dict(m['L'], os=m.get('os'), got=now))
         elif t == 'vals?':
@@ -734,6 +747,8 @@ class App:
             self.compare()
         elif t == 'missing':
             self.missing['Friend'] = m['list']
+            if m['list']:
+                self.to_local({'candidates': m['list']})
             self.ui(self.show_warn)
 
     def receive_chunk(self, m, now):
@@ -854,6 +869,102 @@ class App:
         self.say('Project sent. Your friend opens it as soon as the last file lands.')
         self.ui(self.prog.pack_forget)
 
+    # ---------- sync on save: automation, LFO/macro mappings, anything Live can't sync live ----------
+    def watch_save(self):
+        if not (self.als and self.ws and self.ready and os.path.isfile(self.als)):
+            return
+        mt = os.path.getmtime(self.als)
+        if self.als_mtime is None:
+            self.als_mtime = mt
+        elif mt != self.als_mtime:
+            self.als_mtime = mt
+            self._bg(self.send_save)
+
+    def send_save(self):
+        xml = gzip.open(self.als).read().decode('utf-8', 'replace')
+        remap = {}
+        for raw in set(re.findall(r'<Path Value="([^"]*)"', xml)):
+            p = html.unescape(raw)
+            if p and os.path.isfile(p):
+                remap[raw] = rel = self.rel_for(p)
+                if rel not in self.shared and rel not in self.peer_files:
+                    self.send_file(p, rel)  # a sample they don't have yet
+        rel = '_saves/' + os.path.basename(self.als)
+        self.send_file(self.als, rel)
+        self.send({'t': 'saved', 'name': self.me, 'als': rel, 'map': remap})
+        self.log('Sent your save to %s (automation, mappings and all).' % (self.peer or 'your friend'))
+
+    def show_save(self, m):
+        self.pending_save = m
+        self.load_lbl.config(text="%s saved. Load it to get their automation, LFO mappings and the rest. "
+                                  "It reloads the set." % m['name'])
+        self.load_row.pack(fill='x', pady=(8, 0), after=self.say_lbl)
+
+    def load_save(self):
+        m, self.pending_save = self.pending_save, None
+        self.load_row.pack_forget()
+        if not (m and self.als):
+            return
+        xml = gzip.open(os.path.join(self.projdir, safe_rel(m['als']))).read().decode('utf-8')
+        for raw, rel in m['map'].items():  # their sample paths -> ours (our originals, or our copies)
+            local = self.path_in('@proj/' + rel).replace('\\', '/')
+            xml = xml.replace('<Path Value="%s"' % raw, '<Path Value="%s"' % html.escape(local))
+        backup = os.path.join(os.path.dirname(self.als), 'Backup')
+        os.makedirs(backup, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(self.als))[0]
+        shutil.copy2(self.als, os.path.join(backup, '%s [before %s %s].als' % (
+            stem, safe_rel(m['name']).replace(os.sep, '_'), time.strftime('%Y-%m-%d %H%M%S'))))
+        with gzip.open(self.als, 'wb') as fh:
+            fh.write(xml.encode('utf-8'))
+        self.als_mtime = os.path.getmtime(self.als)  # our write, not a save of yours
+        self.ready, self.wait_reload = False, time.time()
+        self.say("Loading %s's save. If Ableton asks about your current set, choose Don't Save "
+                 "(your version is in the project's Backup folder)." % m['name'])
+        open_file(self.als)
+
+    # ---------- bounce tracks whose plugins the friend doesn't have ----------
+    def show_bounce(self, cands):
+        for w in self.bounce_box.winfo_children():
+            w.destroy()
+        self.bounce_vars = []
+        if not cands:
+            return self.bounce_box.pack_forget()
+        tk.Label(self.bounce_box, text='BOUNCE FOR %s' % (self.peer or 'YOUR FRIEND').upper(), font=(MONO, 8, 'bold'),
+                 fg=DIM, bg=BG).pack(anchor='w')
+        for i, name, plugins in cands:
+            v = tk.BooleanVar(value=True)
+            self.bounce_vars.append((i, v))
+            tk.Checkbutton(self.bounce_box, text='%s  (%s)' % (name, ', '.join(plugins)), variable=v,
+                           font=(MONO, 9), fg=FG, bg=BG, activebackground=BG, activeforeground=FG,
+                           selectcolor=BG, highlightthickness=0, bd=0).pack(anchor='w')
+        row = tk.Frame(self.bounce_box, bg=BG)
+        row.pack(fill='x', pady=(4, 0))
+        self.bounce_loop = tk.BooleanVar(value=False)
+        tk.Checkbutton(row, text='Loop region only', variable=self.bounce_loop, font=(MONO, 9), fg=DIM, bg=BG,
+                       activebackground=BG, selectcolor=BG, highlightthickness=0, bd=0).pack(side='left')
+        self.btn(row, 'BOUNCE', self.do_bounce).pack(side='right')
+        self.bounce_box.pack(fill='x', pady=(8, 0), after=self.warn_lbl if self.warn_lbl.winfo_manager()
+                             else self.say_lbl)
+
+    def do_bounce(self):
+        tracks = [i for i, v in self.bounce_vars if v.get()]
+        if tracks:
+            self.to_local({'bounce': {'tracks': tracks, 'range': 'loop' if self.bounce_loop.get() else 'song'}})
+
+    def bounce_state(self, m):
+        st = m['bounce']
+        if st == 'recording':
+            self.say('Bouncing %d track(s): Ableton plays for about %d s. Leave play/stop alone until it stops.'
+                     % (m['n'], m['secs'] + 1))
+            self.send({'t': 'note', 'text': '%s is bouncing %d track(s) for you (about %d s).'
+                       % (self.me, m['n'], m['secs'] + 1)})
+            self.bounce_box.pack_forget()
+        elif st == 'done':
+            self.say("Bounce done. Your friend hears the audio as soon as it arrives; you keep hearing the plugin.")
+            self.send({'t': 'note', 'text': "%s's bounce is on its way." % self.me})
+        else:
+            self.say('Bounce ' + st)
+
     def open_project(self, m):
         als = os.path.join(self.projdir, safe_rel(m['als']))
         if not als.endswith('.als'):
@@ -864,6 +975,7 @@ class App:
             xml = xml.replace('<Path Value="%s"' % raw, '<Path Value="%s"' % html.escape(local))
         with gzip.open(als, 'wb') as fh:
             fh.write(xml.encode('utf-8'))
+        self.als = als  # our copy of the set: watched for saves from here on
         self.got_project, self.ready, self.wait_reload = True, False, time.time()
         self.ui(self.prog.pack_forget)
         self.say('Opening the project in Ableton. If it asks about saving your old set, pick whatever you like.')
@@ -901,6 +1013,7 @@ class App:
         srv.listen(1)
         while True:
             conn, _ = srv.accept()
+            self.conns.append(conn)
             self.local, self.local_t, self.script_ver = conn, time.time(), None
             if self.wait_reload:
                 self.ready, self.wait_reload = True, None
@@ -917,8 +1030,10 @@ class App:
                     self.log('Skipped a message from Ableton: %r' % e)
         except Exception as e:
             self.log('Lost Ableton: %s' % e)
-        if self.local is conn:
-            self.local = None
+        if conn in self.conns:
+            self.conns.remove(conn)
+        if self.local is conn:  # another Ableton connection may still be open (script reconnects): use it
+            self.local = self.conns[-1] if self.conns else None
 
     def from_ableton(self, m):
         if isinstance(m.get('set'), dict) and m.get('tag') != 'digest':
@@ -926,11 +1041,17 @@ class App:
         if 'hello' in m:
             self.script_ver = m['hello']
             self.dump('live_caps.json', m.get('caps'))
+            if self.missing['Friend']:
+                self.to_local({'candidates': self.missing['Friend']})
             return
         if 'missing' in m:
             self.missing['You'] = m['missing']
             self.send({'t': 'missing', 'list': m['missing']})
             return self.ui(self.show_warn)
+        if 'candidates' in m:
+            return self.ui(self.show_bounce, m['candidates'])
+        if 'bounce' in m:
+            return self.ui(self.bounce_state, m)
         if 'failed' in m:
             return self.log("Couldn't copy a change from your friend: " + m['failed'])
         if m.get('tag') == 'digest':
@@ -959,6 +1080,10 @@ class App:
     def check_sync(self):
         if self.ready and self.local and self.ws:
             self.to_local({'full': 'digest'})
+        try:
+            self.watch_save()
+        except OSError:
+            pass
         self.root.after(4000, self.check_sync)
 
     def comparable(self, k, v):

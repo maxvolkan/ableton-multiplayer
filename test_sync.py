@@ -111,6 +111,22 @@ assert os.path.isfile(hpath) and open(hpath, 'rb').read() == open(clap, 'rb').re
 # ...and when that comes back (host echo / FIX), the joiner maps it to its own original file.
 assert joiner.path_in(host.path_out(hpath)) == os.path.normpath(clap), joiner.path_in(host.path_out(hpath))
 
+# Sync on save: the joiner saves (automation etc. live in the file); the host loads it with ITS sample paths.
+saves = []
+host.show_save = saves.append
+joiner.als_mtime = os.path.getmtime(joiner.als)
+os.utime(joiner.als, (time.time() + 5, time.time() + 5))  # "Ctrl+S" on the joiner
+joiner.watch_save()
+wait(lambda: saves, 'save arrives at host')
+host.pending_save = saves[0]
+opened.clear()
+host.load_save()
+assert opened == [host.als], opened
+loaded = gzip.open(host.als).read().decode()
+assert xml_kick in loaded, loaded  # host's own original kick path, not the joiner's copy
+assert any('before' in f for f in os.listdir(os.path.join(proj, 'Backup'))), os.listdir(os.path.join(proj, 'Backup'))
+host.ready = True
+
 # Same set on both sides (different local sample paths) must hash the same.
 host.make_digest({'t0.c0': [4.0, snare, None], 't0.name': 'Bass', 's.tempo': 128.0})
 joiner.make_digest({'t0.c0': [4.0, path, None], 't0.name': 'Bass', 's.tempo': 128.0})

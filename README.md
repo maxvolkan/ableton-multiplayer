@@ -23,8 +23,15 @@ A fake cursor glides around Ableton, clicks, and drags real knobs. Everything yo
 - `test_sync.py` is an end-to-end check that runs without Ableton.
 - `build.bat` builds the Windows .exe locally. GitHub Actions builds both versions on every push.
 
+## What syncs
+
+- Live: knobs (also inside racks), devices and rack chains, notes, clips, samples, Simpler settings, track mute/volume/pan/sends, tempo.
+- Private to each computer: solo, record arm, monitoring, view. Play / stop / playhead only when the checkbox is on.
+- On save: when one of you saves, the other gets **LOAD THEIR SAVE**. That brings arrangement automation, LFO and macro mappings, warp markers and everything else Live can't sync live. Your previous version goes to the project's Backup folder.
+- Plugins only one of you has: the app offers **BOUNCE**. It records those tracks to audio in one real-time pass. The friend hears the audio; you keep the plugin.
+
 ## Limits
 
-- Devices inside racks, automation, clip launching, reordering tracks, and audio clip trims don't sync.
-- A plugin only syncs if both people have it. Missing plugins are listed in the app.
-- The friend's cursor is placed relative to the Ableton window, and only shows while Ableton is in front.
+- Arrangement automation and modulation mappings sync on save, not live (Live doesn't let scripts read or write them).
+- Removing a chain from a non-drum rack has to be done on both computers.
+- Left/right, the friend's cursor lands at the same fraction of the visible timeline. Press "Optimize Arrangement Width" on both computers to line it up.

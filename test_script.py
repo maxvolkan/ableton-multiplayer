@@ -73,11 +73,22 @@ class Track(Obj):
 class Song(Obj):
     def __init__(self):
         super().__init__(tracks=[Track('Drums'), Track('Bass')], return_tracks=[], master_track=Track('Main'),
-                         tempo=120.0, is_playing=False, current_song_time=0.0, loop=False, loop_start=0.0)
+                         tempo=120.0, is_playing=False, current_song_time=0.0, loop=False, loop_start=0.0,
+                         loop_length=8.0, last_event_time=32.0, metronome=True, record_mode=False)
         self.view = Obj(selected_track=self.tracks[0], selected_parameter=None)
 
+    def start_playing(self):
+        self.is_playing = True
+
+    def stop_playing(self):
+        self.is_playing = False
+
     def create_midi_track(self, i):
-        self.tracks.insert(i, Track('MIDI'))
+        t = Track('MIDI')
+        t.available_input_routing_types = [Obj(display_name=x.name) for x in self.tracks] + [Obj(display_name='No Input')]
+        t.available_input_routing_channels = [Obj(display_name='Post FX'), Obj(display_name='Post Mixer')]
+        t.arm, t.can_be_armed, t.current_monitoring_state = False, True, 1
+        self.tracks.insert(i, t)
 
     create_audio_track = create_midi_track
 
@@ -110,6 +121,8 @@ cs.ControlSurface = ControlSurface
 sys.modules['_Framework'], sys.modules['_Framework.ControlSurface'] = fw, cs
 sys.path.insert(0, 'remote_script')
 from AbletonMultiplayer import Multiplayer  # noqa: E402
+import AbletonMultiplayer  # noqa: E402
+AbletonMultiplayer.PORT = 9  # nothing listens there: never reach a real running app
 
 
 def shape(holder):
@@ -215,5 +228,32 @@ assert 's.pos' in A._out
 moved()  # playing along / no change while stopped would still count; that's fine, value-equal sends are dropped
 B._apply({'set': {'s.play': True, 's.pos': 16.0}})
 assert sb.current_song_time == 16.0 and sb.is_playing
+# 9. bounce: Bass uses a plugin the friend lacks -> a muted-here audio track records under it, then all restored
+sa = A.song()
+bass = sa.tracks[1]
+bass.devices.append(Device('PluginDevice', 'Serum', bass))
+bass.devices[-1].name = 'Serum'
+for t in sa.tracks:
+    t.arm, t.can_be_armed = getattr(t, 'arm', False), True
+sa.tracks[0].arm = True  # the user had Drums armed
+A._rebuild(push=True)
+sent = []
+A._send = sent.append
+A._apply({'candidates': ['Serum']})
+assert sent[-1] == {'candidates': [[1, 'Bass', ['Serum']]]}, sent
+A._apply({'bounce': {'tracks': [1], 'range': 'song'}})
+assert sent[-1]['bounce'] == 'recording', sent[-1]
+nt = sa.tracks[2]
+assert nt.name == 'Bass [bounce]' and nt.arm and nt.input_routing_type.display_name == 'Bass', nt.__dict__
+assert nt.input_routing_channel.display_name == 'Post Mixer' and nt.current_monitoring_state == 2
+assert sa.is_playing and sa.record_mode and not sa.tracks[0].arm and not sa.metronome
+A._tick()
+assert A._bounce  # still recording
+sa.current_song_time = 40.0  # past the song end
+A._tick()
+assert not A._bounce and not sa.is_playing and not sa.record_mode and sa.metronome and sa.tracks[0].arm
+assert nt.mute and not nt.arm and sent[-1]['bounce'] == 'done', sent[-1]
+A._rebuild(push=True)
+assert 't2.mute' not in A._reg and 't1.mute' not in A._reg and 't0.mute' in A._reg  # pair mutes stay local
 print(song_shape(B.song()))
 print('ok')
