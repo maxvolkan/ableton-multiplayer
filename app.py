@@ -41,7 +41,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 3  # must match VERSION in the Remote Script
-APP_VERSION = 11    # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 12    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -476,10 +476,15 @@ class App:
                 vals[k] = re.sub(r'^([A-L]-)+', '', vals[k]) or vals[k]
 
     def drop_play(self, m):
-        """Play/stop stays on each computer unless 'Play / stop together' is ticked."""
-        if not self.cfg.get('play_sync'):  # plain dict: read from network threads, tk vars can't be
-            m['set'].pop('s.play', None)
-            m.get('info', {}).pop('s.play', None)
+        """Private to each computer: solo always, play/stop unless 'Play / stop together' is ticked."""
+        for k in [k for k in m['set'] if self.private(k)]:
+            m['set'].pop(k, None)
+            m.get('info', {}).pop(k, None)
+
+    def private(self, k):
+        if k == 's.play':
+            return not self.cfg.get('play_sync')  # plain dict: read from network threads, tk vars can't be
+        return k.endswith('.solo')
 
     def save_play_sync(self):
         self.cfg['play_sync'] = self.play_sync.get()
@@ -973,7 +978,7 @@ class App:
     def make_digest(self, vals):
         groups = {}
         for k, v in vals.items():
-            if not k.startswith('v.') and k != 's.play':
+            if not k.startswith('v.') and k != 's.play' and not k.endswith('.solo'):
                 groups.setdefault(k.split('.')[0], []).append([k, self.comparable(k, v)])
         self.mine_vals = {g: dict(items) for g, items in groups.items()}
         dig = {g: hashlib.md5(json.dumps(sorted(items)).encode()).hexdigest()[:12] for g, items in groups.items()}
