@@ -145,6 +145,20 @@ x, y, edge = b.from_space.__func__(type('B', (), {'lay': folded})(), json.loads(
 assert edge is None and y == folded['lanes'][0]['top'] + 15, (y, folded['lanes'][0])
 a.lay['t'] = time.time() - 5
 assert 'lane' not in a.to_space(400 + 450, snare_a['top'] + 10, (0, 0, 1920, 1080))  # stale: no lane claims
+# A friend's cursor actually draws (it crashed when measuring hidden labels).
+host.ableton_rect = lambda: (0, 0, 1920, 1080)
+host.lay = dict(fake_layout(0, 1.0, 400), t=time.time())
+host.on_remote({'t': 'cur', 'name': 'Pal', 'down': True, 'rdown': False, 'x': .5, 'y': .5,
+                'lane': [['Drums', 'Kick'], 0, 0], 'fy': .5, 'xf': .2})
+host.root.after = lambda *x: None
+host.frame()
+assert host.cursors['Pal']['shown'] and host.cursors['Pal']['canvas'].bbox('tag'), 'cursor not drawn'
+
+# Sync check ignores audio clip lengths (can't be set) and float noise, but not real differences.
+assert host.comparable('t1.arr', [[0.0, 7.9, 'x.wav', None]]) == host.comparable('t1.arr', [[0.0, 16.0, 'x.wav', None]])
+assert host.comparable('t1.arr', [[0.0, 4.0, None, []]]) != host.comparable('t1.arr', [[0.0, 8.0, None, []]])
+assert host.comparable('t1.d0.p1', 0.30000001) == host.comparable('t1.d0.p1', 0.3)
+
 m = a.to_space(100, 300, (0, 0, 1920, 1080))  # in the browser: offset in UI units
 assert m['pane'] == 'Browser' and b.from_space(m, (0, 0, 2560, 1440))[:2] == (150, 80 + 220 * 1.5)
 print('ok')

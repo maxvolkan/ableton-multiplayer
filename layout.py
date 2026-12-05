@@ -20,12 +20,14 @@ def _finish(win, panes, arr, tl, items, heads=None):
     if tl is None and arr and heads:  # Mac has no 'Timeline' element: the lanes sit left of the track headers
         tl = (arr[0], heads[1], heads[0], heads[3])
     lanes, full, leaf = [], {}, {}
-    # Returns + Main are pinned to the bottom, so their tops jump back up after the last (scrolled) track.
+    # Returns + Main are pinned to the bottom: Main is the last top-level row, returns ('A-Reverb') right before it.
     top_level = [i for i, it in enumerate(items) if it[3] == 0]
     pinned_from = len(items)
-    for a, b in zip(top_level, top_level[1:]):
-        if items[b][1] < items[a][1]:
-            pinned_from = b
+    if top_level and items[top_level[-1]][0][-1] in ('Main', 'Master'):
+        k = len(top_level) - 1
+        while k > 0 and re.match(r'^[A-L]-', items[top_level[k - 1]][0][-1]):
+            k -= 1
+        pinned_from = top_level[k]
     for i, (path, top, h, _) in enumerate(items):
         o = full.get(path, 0)
         lo = leaf.get(path[-1], 0)

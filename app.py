@@ -657,6 +657,11 @@ class App:
                 self.to_local({'ops': m['ops'], 'set': walk(m['set'], self.path_in)})
         elif t == 'need_full' and self.role == 'host':
             self.to_local({'full': 'push'})
+        elif t == 'vals?':
+            mine = getattr(self, 'mine_vals', {})
+            self.send({'t': 'vals', 'v': {g: mine.get(g, {}) for g in m['g']}})
+        elif t == 'vals':
+            self.ui(self.explain, m['v'])
         elif t == 'digest':
             self.theirs, self.theirs_t = (m['d'], m['names']), now
             self.compare()
@@ -884,11 +889,27 @@ class App:
             self.to_local({'full': 'digest'})
         self.root.after(4000, self.check_sync)
 
+    def comparable(self, k, v):
+        """A value as both sides can agree on it: our sample names, rounded numbers, and no audio clip
+        lengths (a clip the other side creates gets the sample's own length; that can't be set)."""
+        v = walk(v, self.path_key)
+        if k.endswith('.arr') and isinstance(v, list):
+            v = [[c[0], None if c[2] else c[1]] + c[2:] for c in v]
+        elif re.search(r'\.c\d+$', k) and isinstance(v, list) and v[1]:
+            v = [None] + v[1:]
+
+        def r(x):
+            if isinstance(x, float):
+                return round(x, 4)
+            return [r(y) for y in x] if isinstance(x, list) else x
+        return r(v)
+
     def make_digest(self, vals):
         groups = {}
         for k, v in vals.items():
             if not k.startswith('v.') and k != 's.play':
-                groups.setdefault(k.split('.')[0], []).append([k, walk(v, self.path_key)])
+                groups.setdefault(k.split('.')[0], []).append([k, self.comparable(k, v)])
+        self.mine_vals = {g: dict(items) for g, items in groups.items()}
         dig = {g: hashlib.md5(json.dumps(sorted(items)).encode()).hexdigest()[:12] for g, items in groups.items()}
         names = {g: vals.get(g + '.name', {'s': 'Tempo/transport', 'm': 'Main'}.get(g, g)) for g in groups}
         self.mine = (dig, names)
@@ -910,7 +931,23 @@ class App:
             text = '✕ Different tracks. Host: re-send the project.'
         else:
             text = '✕ Out of sync: ' + ', '.join(sorted(str(names.get(g, g)) for g in sure)[:4])
+            if time.time() - getattr(self, 'asked_t', 0) > 20:  # what exactly? (at most every 20 s)
+                self.asked_t = time.time()
+                self.send({'t': 'vals?', 'g': sorted(sure)[:4]})
         self.ui(self.show_sync, text, bool(sure))
+
+    def explain(self, theirs):
+        mine = getattr(self, 'mine_vals', {})
+        names = self.mine[1] if self.mine else {}
+        for g, tv in theirs.items():
+            mv = mine.get(g, {})
+            keys = sorted(k for k in set(mv) | set(tv) if mv.get(k) != tv.get(k))
+            for k in keys[:3]:
+                short = lambda v: (json.dumps(v)[:40] + '…') if len(json.dumps(v)) > 40 else json.dumps(v)
+                self.log('Differs on %s: %s  you %s  friend %s' % (names.get(g, g), k, short(mv.get(k)),
+                                                                    short(tv.get(k))))
+            if len(keys) > 3:
+                self.log('...and %d more on %s' % (len(keys) - 3, names.get(g, g)))
 
     def show_sync(self, text, bad):
         self.sync_lbl.config(text=text, fg=ACC if bad else FG)
@@ -1013,8 +1050,7 @@ class App:
                     m['xf'] = (px - tl[0]) / (tl[2] - tl[0])
                 else:      # track header / mixer strip on the right: measured from the right edge
                     m['xr'] = (arr[2] - px) / sc
-                return m
-        for name, r in L['panes'].items():
+        for name, r in L['panes'].items():  # also sent with a lane: fallback if their side can't find it
             if name not in ('', 'Application') and r[0] <= px < r[2] and r[1] <= py < r[3]:
                 m.update(pane=name, dx=(px - r[0]) / sc, dy=(py - r[1]) / sc)
                 break
@@ -1126,9 +1162,9 @@ class App:
             c['sx'] += (tx - c['sx']) * ease
             c['sy'] += (ty - c['sy']) * ease
             sx, sy = c['sx'], c['sy']
+            self.show_cursor(c, True)  # before drawing: hidden canvas items have no size to measure
             self.draw_cursor(name, c, now, dt, sx, sy)
             c['win'].geometry('+%d+%d' % (sx - TIPX, sy - TIPY))
-            self.show_cursor(c, True)
 
     # ---------- friend cursor: arrow, click ripple, drag trail + chevrons, lagging label, value bubble, idle ----------
     def make_cursor(self, c):
