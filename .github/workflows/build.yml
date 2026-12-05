@@ -22,7 +22,7 @@ jobs:
         run: python test_sync.py
       - name: build
         shell: bash
-        run: python -m PyInstaller --noconfirm --onefile --windowed --name "Ableton Multiplayer" --icon ${{ runner.os == 'Windows' && 'icon.ico' || 'icon.icns' }} --add-data "remote_script${{ runner.os == 'Windows' && ';' || ':' }}remote_script" --add-data "icon.png${{ runner.os == 'Windows' && ';' || ':' }}." app.py
+        run: python -m PyInstaller --noconfirm ${{ runner.os == 'Windows' && '--onefile' || '--onedir' }} --windowed --name "Ableton Multiplayer" --icon ${{ runner.os == 'Windows' && 'icon.ico' || 'icon.icns' }} --add-data "remote_script${{ runner.os == 'Windows' && ';' || ':' }}remote_script" --add-data "icon.png${{ runner.os == 'Windows' && ';' || ':' }}." app.py
       - if: runner.os == 'macOS'
         run: cd dist && ditto -c -k --keepParent "Ableton Multiplayer.app" Ableton-Multiplayer-mac.zip
       - uses: softprops/action-gh-release@v2

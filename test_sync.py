@@ -22,6 +22,7 @@ for bad in ('../x', 'a/../../x', 'C:/x', '/etc/passwd', '\\\\srv\\x'):
 
 tmp = tempfile.mkdtemp()
 app.LIBS = []  # don't install into the real Ableton library
+app.ableton_window = lambda: (None, None)  # nor look at the real Ableton window
 app.PORT = 39299  # the real app may be running and holding the normal ports:
 app.RELAY_PORT = 39297  # never talk to its relay
 proj = os.path.join(tmp, 'host', 'Song Project')
@@ -220,6 +221,9 @@ assert host.comparable('t1.d0.p1', 0.30000001) == host.comparable('t1.d0.p1', 0.
 m = a.to_space(100, 300, (0, 0, 1920, 1080))  # in the browser: offset in UI units
 assert m['pane'] == 'Browser' and b.from_space(m, (0, 0, 2560, 1440))[:2] == (150, 80 + 220 * 1.5)
 # Rejoin after an app restart: files already on disk are not downloaded again; only the set itself is.
+del root.after  # the cursor test above switched timers off: back on
+root.after(16, host.tick)
+host.mark_dirty()  # host edited the set since its last save
 app.APPDIR = os.path.join(tmp, 'joindir')
 j2 = app.App(root)
 got, real2 = [], j2.receive_chunk
@@ -227,6 +231,10 @@ j2.receive_chunk = lambda m, now: (got.append(m['rel']), real2(m, now))
 opened.clear()
 j2.code_e.insert(0, 'ws://127.0.0.1:%d/s' % app.RELAY_PORT)
 j2.start_join()
+# The host's set changed since its last save (live edits): it asks to save first, so the friend gets those edits.
+wait(lambda: 'SAVE YOUR SET' in host.say_lbl.cget('text'), 'host asked to save')
+assert not opened
+os.utime(host.als, (time.time() + 9, time.time() + 9))  # Ctrl+S
 wait(lambda: opened, 'rejoin opens the project')
 assert got and not any('kick' in r for r in got), got
 assert open(got_kick, 'rb').read() == open(kick, 'rb').read()

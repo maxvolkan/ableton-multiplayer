@@ -354,6 +354,18 @@ B._reg['t0.arr'][1](want)
 first = tb.arrangement_clips[0]
 B._reg['t0.arr'][1](want)  # again: same clip kept, notes there
 assert tb.arrangement_clips == [first] and len(first.notes) == 1, (tb.arrangement_clips, first.notes)
+# 15. an audio clip the friend's side re-creates gets their warp mode, warping, gain and pitch, not Live's defaults
+def audio_clip(f, start):
+    c = Obj(start_time=start, length=32.0, is_midi_clip=False, file_path=f,
+            warping=True, warp_mode=0, gain=0.4, pitch_coarse=0, pitch_fine=0.0)
+    tb.arrangement_clips.append(c)
+
+
+tb.create_audio_clip = audio_clip
+B._reg['t0.arr'][1]([[0.0, 8.0, 'a.wav', None, [False, 4, 0.7, -12, 0.0]]])
+c = [c for c in tb.arrangement_clips if not c.is_midi_clip][0]
+assert (c.warping, c.warp_mode, c.gain, c.pitch_coarse) == (False, 4, 0.7, -12), vars(c)
+assert B._reg['t0.arr'][0]() == [[0.0, 32.0, 'a.wav', None, [False, 4, 0.7, -12, 0.0]]], B._reg['t0.arr'][0]()
 # 11. track- only deletes the track the friend deleted (by name), wherever it sits now
 sb = B.song()
 n0 = [t.name for t in sb.tracks]

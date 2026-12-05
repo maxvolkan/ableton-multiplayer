@@ -13,7 +13,7 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 13  # app tells the user to restart Ableton when this doesn't match
+VERSION = 14  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 NOT_HERE = ' (not installed)'  # placeholder rack standing in for a friend's plugin we don't have
@@ -144,6 +144,27 @@ def clip_notes(c):
     return note_list(c) if c.is_midi_clip else None
 
 
+# Audio clip settings that live in the clip, not the file: a clip re-created on the other side starts at Live's defaults.
+CLIP_AUDIO = ('warping', 'warp_mode', 'gain', 'pitch_coarse', 'pitch_fine')
+
+
+def clip_audio(c):
+    if c.is_midi_clip:
+        return None
+    return [round(v, 4) if isinstance(v, float) else v for v in (getattr(c, p) for p in CLIP_AUDIO)]
+
+
+def set_audio(c, vals):
+    if not vals or c.is_midi_clip:
+        return
+    for p, v in zip(CLIP_AUDIO, vals):
+        try:
+            if getattr(c, p) != v and not (isinstance(v, float) and abs(getattr(c, p) - v) < 1e-4):
+                setattr(c, p, v)
+        except Exception:
+            pass  # e.g. a warp mode this Live version doesn't have
+
+
 def fmt(v):
     if isinstance(v, bool):
         return 'on' if v else 'off'
@@ -188,6 +209,13 @@ class Multiplayer(ControlSurface):
         fn = self._mark if key is None else (lambda: self._out.add(key))
         getattr(obj, 'add_%s_listener' % prop)(fn)
         self._listeners.append((getattr(obj, 'remove_%s_listener' % prop), fn))
+
+    def _listen_audio(self, c, key):
+        for p in CLIP_AUDIO:
+            try:
+                self._listen(c, p, key)
+            except AttributeError:
+                pass  # no listener for it in this Live version: still synced with the clip's other changes
 
     def _driven(self, key):
         p = self._params.get(key)
@@ -308,7 +336,7 @@ class Multiplayer(ControlSurface):
             if not slot.has_clip:
                 return None
             c = slot.clip
-            return [c.length, clip_file(c), clip_notes(c)]
+            return [c.length, clip_file(c), clip_notes(c), clip_audio(c)]
 
         def put(v):
             if v is None:
@@ -329,6 +357,7 @@ class Multiplayer(ControlSurface):
                 c.loop_end = c.loop_start + v[0]  # its loop got longer/shorter
             if v[2] is not None and c.is_midi_clip:
                 set_notes(c, v[2])
+            set_audio(c, v[3] if len(v) > 3 else None)
 
         def desc():
             v = get()
@@ -341,6 +370,8 @@ class Multiplayer(ControlSurface):
         if slot.has_clip and slot.clip.is_midi_clip:
             self._listen(slot.clip, 'notes', key)
             self._listen(slot.clip, 'loop_end', key)
+        elif slot.has_clip:
+            self._listen_audio(slot.clip, key)
 
     def _arrangement(self, key, t):
         # Whole track's arrangement as one value: [[start, length, file, notes], ...]
@@ -348,7 +379,8 @@ class Multiplayer(ControlSurface):
             return (round(start, 3), f) if f else (round(start, 3), round(length, 3))
 
         def get():
-            return sorted([c.start_time, c.length, clip_file(c), clip_notes(c)] for c in t.arrangement_clips)
+            return sorted([c.start_time, c.length, clip_file(c), clip_notes(c), clip_audio(c)]
+                          for c in t.arrangement_clips)
 
         def put(v):
             want = {ident(*c[:3]): c for c in v}
@@ -359,13 +391,15 @@ class Multiplayer(ControlSurface):
                     have[i] = c
                 else:
                     t.delete_clip(c)
-            for i, (start, length, f, notes) in want.items():
+            for i, w in want.items():
                 if i not in have:
-                    t.create_audio_clip(f, start) if f else t.create_midi_clip(start, length)
+                    t.create_audio_clip(w[2], w[0]) if w[2] else t.create_midi_clip(w[0], w[1])
             for c in t.arrangement_clips:
                 w = want.get(ident(c.start_time, c.length, clip_file(c)))
                 if w and w[3] is not None:
                     set_notes(c, w[3])
+                if w and len(w) > 4:
+                    set_audio(c, w[4])
 
         self._reg[key] = (get, put, lambda: '%s › Arrangement: %d clips' % (t.name, len(t.arrangement_clips)))
         self._listen(t, 'arrangement_clips', key)
@@ -374,6 +408,8 @@ class Multiplayer(ControlSurface):
             self._listen(c, 'start_time', key)
             if c.is_midi_clip:
                 self._listen(c, 'notes', key)
+            else:
+                self._listen_audio(c, key)
 
     def _structure(self, k, holder, out, objs):
         """Snapshot: Live object -> (key, 'dev'|'chain', [child Live objects])."""

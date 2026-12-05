@@ -41,8 +41,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 13  # must match VERSION in the Remote Script
-APP_VERSION = 25    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 14  # must match VERSION in the Remote Script
+APP_VERSION = 26    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -298,6 +298,7 @@ class App:
         self.pending_proj = None         # joiner: 'open the project' message, waiting for the last file
         self.peer_files = set()          # host: files the friend already has (they tell us)
         self.have_evt = threading.Event()  # host: friend answered which offered files they already have
+        self.dirty_mt = None             # .als modified time when the set was first edited after its last save
         self.alias = {}                  # joiner: rel -> other local name, when Ableton holds the real one open
         self.again = False               # host: friend reconnected mid-transfer, do another pass for the gaps
         self.tunnel = None
@@ -607,10 +608,25 @@ class App:
         self.log('Sharing ' + self.als)
         self.when_saved(lambda: self._bg(self.host_thread))
 
-    def when_saved(self, then):
+    def changed_since_save(self):
+        """The set has edits that aren't in the .als on disk (so a friend downloading it now would miss them)."""
         hwnd, title = ableton_window()
         if title and '*' in title.split(' - Ableton Live')[0]:
-            self.say_lbl.config(text='PRESS CTRL+S IN ABLETON TO SAVE YOUR SET. WAITING...')
+            return True
+        try:
+            if self.dirty_mt is not None and os.path.getmtime(self.als) != self.dirty_mt:
+                self.dirty_mt = None  # saved since
+        except (OSError, TypeError):
+            self.dirty_mt = None
+        return self.dirty_mt is not None
+
+    def mark_dirty(self):
+        if self.als and os.path.isfile(self.als):  # unsaved while the file still has this time
+            self.dirty_mt = os.path.getmtime(self.als)
+
+    def when_saved(self, then):
+        if self.changed_since_save():
+            self.say_lbl.config(text='PRESS %s IN ABLETON TO SAVE YOUR SET. WAITING...' % ('CTRL+S' if WIN else 'CMD+S'))
             return self.root.after(1000, self.when_saved, then)
         then()
 
@@ -745,7 +761,7 @@ class App:
                 self.say('%s joined. Send the code to anyone else who wants in.' % m['name'])
                 if m['role'] == 'join' and not m['have']:
                     self.peer_files = set(m.get('files', []))
-                    self._bg(self.send_project)
+                    self.ui(self.when_saved, lambda: self._bg(self.send_project))  # with every edit in the file
         elif t == 'cur':
             c = self.cursor(m['name'])
             if m.get('hide'):
@@ -809,6 +825,7 @@ class App:
                 if infos:  # little value bubble next to their cursor
                     c['value'], c['value_t'] = infos[-1].split(' › ')[-1], now
             if self.ready and (m['ops'] or m['set']):
+                self.mark_dirty()
                 self.to_local({'ops': m['ops'], 'set': walk(m['set'], self.path_in)})
         elif t == 'need_full' and self.role == 'host':
             self.to_local({'full': 'push'})
@@ -1102,10 +1119,17 @@ class App:
     # ---------- Ableton side ----------
     def local_server(self):
         srv = socket.socket()
-        try:
-            srv.bind(('127.0.0.1', PORT))
-        except OSError:
-            return self.say('Another copy of Ableton Multiplayer is already running. Close this one.')
+        for tries in range(10):  # right after an update the old copy may still be closing
+            try:
+                srv.bind(('127.0.0.1', PORT))
+                break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            self.say('Ableton Multiplayer is already open. Closing this second copy...')
+            if getattr(sys, 'frozen', False):
+                self.ui(self.root.after, 3000, self.quit)
+            return
         srv.listen(1)
         while True:
             conn, _ = srv.accept()
@@ -1175,6 +1199,8 @@ class App:
         self.drop_play(m)
         if not (m.get('ops') or m['set']):
             return
+        if m.get('ops') or any(k not in TRANSPORT and not k.startswith('v.') for k in m['set']):
+            self.mark_dirty()
         self.show_changes('You', m)
         self.send({'t': 'live', 'name': self.me, 'ops': m.get('ops', []), 'set': walk(m['set'], self.path_out),
                    'info': m.get('info', {})})
