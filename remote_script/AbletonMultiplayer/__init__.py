@@ -11,7 +11,7 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 4  # app tells the user to restart Ableton when this doesn't match
+VERSION = 5  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 
@@ -44,6 +44,37 @@ def all_devices(holder):
             for ch in d.chains:
                 for sub in all_devices(ch):
                     yield sub
+
+
+# Simpler settings that aren't knobs: the mode (changes which knobs exist!), slicing, warp, gain, markers.
+SIMPLER_PROPS = ('playback_mode', 'slicing_playback_mode', 'retrigger', 'voices')
+SAMPLE_PROPS = ('gain', 'warping', 'warp_mode', 'slicing_style', 'slicing_sensitivity', 'slicing_beat_division',
+                'slicing_region_count', 'start_marker', 'end_marker', 'beats_granulation_resolution',
+                'beats_transient_envelope', 'beats_transient_loop_mode', 'complex_pro_formants',
+                'complex_pro_envelope', 'texture_flux', 'texture_grain_size', 'tones_grain_size')
+
+
+def read_props(obj, names):
+    out = {}
+    for n in names:
+        try:
+            v = getattr(obj, n)
+        except Exception:
+            continue
+        out[n] = v if isinstance(v, (bool, float)) else int(v)  # Live enums -> int for JSON
+    return out
+
+
+def write_props(obj, vals):
+    for n, v in vals.items():
+        try:
+            cur = getattr(obj, n)
+            if cur == v or (not isinstance(cur, (bool, float, int)) and int(cur) == v):
+                continue
+            values = getattr(type(cur), 'values', None)  # Boost enum: int -> enum member
+            setattr(obj, n, values[v] if values else v)
+        except Exception:
+            pass  # read-only here, or not in this Live version
 
 
 def caps():
@@ -109,6 +140,8 @@ class Multiplayer(ControlSurface):
         self._dirty = True
         self._started = False
         self._plugins = None  # name -> browser item, filled on first use
+        self._psig = {}       # device -> its knob names, to notice when the knob list changes
+        self._reknob = []     # key prefixes of devices whose knob list just changed
         self.log_message('AbletonMultiplayer loaded')
 
     # ---------- Live plumbing ----------
@@ -159,6 +192,14 @@ class Multiplayer(ControlSurface):
             dwhere = (lambda d=d: '%s › %s' % (where(), d.name))
             for pi, p in enumerate(d.parameters):  # rack macros are parameters too
                 self._param('%s.p%d' % (dk, pi), p, dwhere)
+            try:
+                self._listen(d, 'parameters')
+            except Exception:
+                pass
+            sig = tuple(p.name for p in d.parameters)
+            if self._psig.get(ptr(d), sig) != sig:
+                self._reknob.append(dk + '.p')
+            self._psig[ptr(d)] = sig
             if d.class_name == 'OriginalSimpler':
                 self._simpler(dk + '.smp', d, dwhere)
             if has_chains(d):
@@ -176,16 +217,33 @@ class Multiplayer(ControlSurface):
                     self._devices(ck, ch, cwhere)
 
     def _simpler(self, key, d, where):
+        # [sample file, Simpler settings, sample settings]
         def get():
-            return d.sample.file_path if d.sample else None
+            smp = d.sample
+            return [smp.file_path if smp else None, read_props(d, SIMPLER_PROPS),
+                    read_props(smp, SAMPLE_PROPS) if smp else {}]
 
         def put(v):
-            if v and get() != v:
-                d.replace_sample(v)
-        self._reg[key] = (get, put, lambda: '%s › Sample: %s' % (
-            where(), (get() or 'none').replace('\\', '/').split('/')[-1]))
+            path, dprops, sprops = (v + [{}, {}])[:3] if isinstance(v, list) else (v, {}, {})
+            if path and (d.sample is None or d.sample.file_path != path):
+                d.replace_sample(path)
+            write_props(d, dprops)
+            if d.sample is not None:
+                write_props(d.sample, sprops)
+
+        def desc():
+            v = get()
+            mode = {0: 'Classic', 1: 'One-Shot', 2: 'Slice'}.get(v[1].get('playback_mode'), '')
+            return '%s › Sample: %s %s' % (where(), (v[0] or 'none').replace('\\', '/').split('/')[-1], mode)
+        self._reg[key] = (get, put, desc)
+        for obj, names in ((d, ('sample',) + SIMPLER_PROPS), (d.sample, SAMPLE_PROPS)):
+            for n in names:
+                try:
+                    self._listen(obj, n, key)
+                except Exception:
+                    pass
         try:
-            self._listen(d, 'sample', key)
+            self._listen(d, 'sample')  # new sample object: listen to its settings instead
         except Exception:
             pass
 
@@ -260,7 +318,7 @@ class Multiplayer(ControlSurface):
         for di, d in enumerate(holder.devices):
             if has_chains(d):
                 dk = '%s.d%d' % (k, di)
-                out[ptr(d)] = (dk, 'chain', [ptr(c) for c in d.chains])
+                out[ptr(d)] = (dk, 'chain', [ptr(c) for c in d.chains], [getattr(c, 'in_note', None) for c in d.chains])
                 objs[ptr(d)] = d
                 for ci, ch in enumerate(d.chains):
                     self._structure('%s.c%d' % (dk, ci), ch, out, objs)
@@ -358,11 +416,12 @@ class Multiplayer(ControlSurface):
                             for j, d in enumerate(tracks[i].devices):
                                 ops += self._dev_ops('t%d' % i, j, d, tracks[i].name)
                             fresh.append('t%d.' % i)
-                for cp, (k, kind, kids) in new_d.items():
+                for cp, (k, kind, kids) in [(c, v[:3]) for c, v in new_d.items()]:
                     if cp not in old_d or old_d[cp][2] == kids:
                         continue  # brand-new containers ride along with their parent's ops
                     holder, okids = objs[cp], old_d[cp][2]
-                    ops += [{'op': 'dev-' if kind == 'dev' else 'chain-', 't': k, 'i': i}
+                    notes = old_d[cp][3] if len(old_d[cp]) > 3 else [None] * len(okids)
+                    ops += [{'op': 'dev-' if kind == 'dev' else 'chain-', 't': k, 'i': i, 'note': notes[i]}
                             for i in reversed(range(len(okids))) if okids[i] not in kids]
                     for i, p in enumerate(kids):
                         if p in okids:
@@ -373,6 +432,9 @@ class Multiplayer(ControlSurface):
                         else:
                             ops += self._chain_ops(k, i, holder.chains[i])
                             fresh.append('%s.c%d.' % (k, i))
+        if push:
+            fresh += self._reknob  # our device swapped its knobs (e.g. Simpler mode): send the new ones
+        self._reknob = []
         if not self._snap or self._snap[0] != new_t:
             self._known = {}  # track indexes shifted, old keys mean nothing now
         self._snap = (new_t, new_d)
@@ -471,7 +533,13 @@ class Multiplayer(ControlSurface):
             if op.get('note') is not None:
                 rack.chains[op['i']].in_note = op['note']  # drum pad
         elif kind == 'chain-':
-            self._obj(op['t']).delete_chain(op['i'])
+            rack = self._obj(op['t'])
+            if hasattr(rack, 'delete_chain'):
+                rack.delete_chain(op['i'])
+            elif op.get('note') is not None and hasattr(rack, 'drum_pads'):
+                rack.drum_pads[op['note']].delete_all_chains()  # Live has no delete_chain: clear the pad
+            else:
+                raise Exception("Live can't remove rack chains from a script; remove it on both computers")
 
     def _apply(self, msg):
         if msg.get('full'):
@@ -495,15 +563,20 @@ class Multiplayer(ControlSurface):
                 self._send({'failed': '%s: %s' % (op.get('name', op['op']), e)})
         if msg.get('ops'):
             self._rebuild(False)
-        for k, v in msg.get('set', {}).items():
-            r = self._reg.get(k)
-            if not r:
-                continue
-            try:
-                r[1](v)
-                self._known[k] = r[0]()
-            except Exception as e:
-                self.log_message('AbletonMultiplayer set %s failed: %r' % (k, e))
+        vals = msg.get('set', {})
+        first = [k for k in vals if k.endswith('.smp')]
+        for batch in (first, [k for k in vals if not k.endswith('.smp')]):
+            for k in batch:
+                r = self._reg.get(k)
+                if not r:
+                    continue
+                try:
+                    r[1](vals[k])
+                    self._known[k] = r[0]()
+                except Exception as e:
+                    self.log_message('AbletonMultiplayer set %s failed: %r' % (k, e))
+            if batch is first and first:
+                self._rebuild(False)  # Simpler mode may have swapped its knobs; keys must point at the new ones
 
     # ---------- socket to helper app ----------
     def _send(self, msg):

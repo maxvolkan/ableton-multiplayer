@@ -40,8 +40,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 4  # must match VERSION in the Remote Script
-APP_VERSION = 13    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 5  # must match VERSION in the Remote Script
+APP_VERSION = 14    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -975,6 +975,8 @@ class App:
         def r(x):
             if isinstance(x, float):
                 return round(x, 4)
+            if isinstance(x, dict):
+                return {a: r(b) for a, b in x.items()}
             return [r(y) for y in x] if isinstance(x, list) else x
         return r(v)
 
@@ -1135,6 +1137,10 @@ class App:
                     m['xh'] = (px - hd[0]) / max(hd[2] - hd[0], 1)
                 else:      # mixer strip on the right: measured from the right edge
                     m['xr'] = (arr[2] - px) / sc
+        for i, (name, r) in enumerate(L.get('devs', [])):
+            if r[0] <= px < r[2] and r[1] <= py < r[3]:
+                m.update(dev=[i, name], ddx=(px - r[0]) / sc, ddy=(py - r[1]) / sc)
+                break
         for name, r in L['panes'].items():  # also sent with a lane: fallback if their side can't find it
             if name not in ('', 'Application') and r[0] <= px < r[2] and r[1] <= py < r[3]:
                 m.update(pane=name, dx=(px - r[0]) / sc, dy=(py - r[1]) / sc)
@@ -1174,6 +1180,14 @@ class App:
                         elif y > bottom:
                             y, edge = bottom, 'down'
                     return x, y, edge
+            devs = L.get('devs', [])
+            if 'dev' in m and devs:
+                i, name = m['dev']
+                hit = (next((d for j, d in enumerate(devs) if j == i and d[0] == name), None) or
+                       next((d for d in devs if d[0] == name), None) or (devs[i] if i < len(devs) else None))
+                if hit:
+                    r = hit[1]
+                    return min(r[0] + m['ddx'] * sc, r[2] - 2), min(r[1] + m['ddy'] * sc, r[3] - 2), None
             r = L['panes'].get(m.get('pane'))
             if r:
                 return min(r[0] + m['dx'] * sc, r[2] - 2), min(r[1] + m['dy'] * sc, r[3] - 2), None

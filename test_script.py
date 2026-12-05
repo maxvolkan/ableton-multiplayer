@@ -169,5 +169,41 @@ assert b_rack.chains[0].devices[1].parameters[1].value == 0.7 and b_rack.chains[
 # 6. a new track that arrives with an instrument rack already on it
 sync(lambda s: (s.create_midi_track(2), s.tracks[2].insert_device('Instrument Rack', 0),
                 s.tracks[2].devices[0].insert_chain(0), s.tracks[2].devices[0].chains[0].insert_device('Operator', 0)))
+# 7. Simpler mode change swaps its knob list: B gets the mode first, then the right knobs
+class Enum(int):
+    values = None
+
+
+Enum.values = {i: Enum(i) for i in range(3)}
+for side in (A, B):
+    smp = side.song().tracks[0].devices[1].chains[0].devices[0]
+    smp.playback_mode = Enum(0)
+    smp.sample = Obj(file_path='/s/kick.wav', gain=1.0, slicing_style=Enum(0))
+    side._rebuild(push=False)
+a_smp = A.song().tracks[0].devices[1].chains[0].devices[0]
+a_smp.playback_mode = Enum(2)
+a_smp.sample.gain = 0.5
+a_smp.parameters = [param('Device On', 1.0), param('Slice Sens', 0.9)]  # Live swaps knobs on mode change
+A._out.add('t0.d1.c0.d0.smp')
+A._rebuild(push=True)
+vals = {k: A._reg[k][0]() for k in A._out if k in A._reg}
+assert 't0.d1.c0.d0.p1' in vals, sorted(vals)  # all knobs of the swapped device get re-sent
+b_smp = B.song().tracks[0].devices[1].chains[0].devices[0]
+real_put = None
+
+
+def swap_on_mode(k, put):
+    def wrapped(v):
+        put(v)
+        if b_smp.playback_mode == 2:
+            b_smp.parameters = [param('Device On', 1.0), param('Slice Sens', 0.0)]
+    return wrapped
+
+
+B._reg['t0.d1.c0.d0.smp'] = (B._reg['t0.d1.c0.d0.smp'][0], swap_on_mode('', B._reg['t0.d1.c0.d0.smp'][1]),
+                             B._reg['t0.d1.c0.d0.smp'][2])
+B._apply({'set': vals})
+assert b_smp.playback_mode == 2 and b_smp.sample.gain == 0.5, (b_smp.playback_mode, b_smp.sample.gain)
+assert b_smp.parameters[1].value == 0.9, b_smp.parameters[1].value
 print(song_shape(B.song()))
 print('ok')

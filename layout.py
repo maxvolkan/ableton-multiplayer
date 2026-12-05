@@ -13,7 +13,7 @@ def norm(name):
     return re.sub(r'^([A-L])-(?=-)', '', name)
 
 
-def _finish(win, panes, arr, tl, items, heads=None):
+def _finish(win, panes, arr, tl, items, heads=None, devs=()):
     """items: [(path, top, h, depth)] in track order. panes: {name: rect} of the window's main areas."""
     if not win:
         return None
@@ -36,7 +36,8 @@ def _finish(win, panes, arr, tl, items, heads=None):
     pinned_top = min([ln['top'] for ln in lanes if ln['pinned']] or [tl[3] if tl else 0])
     control = panes.get('Control')
     return {'win': win, 'scale': (control[3] - control[1]) / BASE_CONTROL_H if control else 1.0,
-            'arr': arr, 'tl': tl, 'heads': heads, 'lanes': lanes, 'pinned_top': pinned_top, 'panes': panes}
+            'arr': arr, 'tl': tl, 'heads': heads, 'lanes': lanes, 'pinned_top': pinned_top, 'panes': panes,
+            'devs': list(devs)}  # devices in the bottom panel, left to right: [name, rect]
 
 
 if sys.platform == 'win32':
@@ -75,10 +76,14 @@ if sys.platform == 'win32':
         CHILDREN, SUBTREE = 3, 7  # TreeScope_Element|Children, TreeScope_Subtree
         root = _cache(_uia.ElementFromHandle(hwnd), CHILDREN)
         arr = tl = heads = None
-        items, panes, strips = [], {}, []
+        items, panes, strips, devs = [], {}, [], []
         for el in _kids(root):
             name = el.CachedName
             panes[name] = _rect(el)
+            if name == 'Device Detail':
+                for d in _kids(_cache(el, CHILDREN)):
+                    if d.CachedControlType == UIA.UIA_GroupControlTypeId:
+                        devs.append([d.CachedName, _rect(d)])
             if name == 'Arrangement':
                 arr = _rect(el)
                 for sub in _kids(_cache(el, CHILDREN)):
@@ -101,7 +106,7 @@ if sys.platform == 'win32':
                         walk(_cache(sub, SUBTREE), (), 0)
         if len(strips) > len(items):  # Live sometimes stops listing track headers after the first group
             items = strips
-        return _finish(_rect(root), panes, arr, tl, items, heads)
+        return _finish(_rect(root), panes, arr, tl, items, heads, devs)
 
 elif sys.platform == 'darwin':
     # ponytail: written against Live 12's Windows tree; the Mac (VoiceOver) tree is assumed to use the same names.
@@ -142,7 +147,7 @@ elif sys.platform == 'darwin':
         win = _attr(app, 'AXMainWindow') or _attr(app, 'AXFocusedWindow')
         if win is None:
             return None
-        panes, arr_el, budget = {}, None, 300
+        panes, arr_el, dd_el, budget = {}, None, None, 300
         level = _kids(win)
         for _ in range(5):
             nxt = []
@@ -155,6 +160,8 @@ elif sys.platform == 'darwin':
                         panes[n] = r
                     if n == 'Arrangement':
                         arr_el = el
+                    if n == 'Device Detail':
+                        dd_el = el
                 elif budget > 0:
                     nxt.extend(_kids(el))
             level = nxt
@@ -194,7 +201,12 @@ elif sys.platform == 'darwin':
                     if r and r[3] - r[1] > 8 and r[2] - r[0] > 0.6 * width:  # a track row, not a button
                         items.append(((n,), r[1], r[3] - r[1], 0))  # the Mac lists group members flat
             rows(heads, 0)
-        return _finish(_rect(win), panes, panes.get('Arrangement'), tl and _rect(tl), items, hr or None)
+        devs = []
+        for d in (_kids(dd_el) if dd_el is not None else []):
+            n, r = _name(d), _rect(d)
+            if n and r and r[3] - r[1] > 40:  # device boxes, not the panel's small buttons
+                devs.append([n, r])
+        return _finish(_rect(win), panes, panes.get('Arrangement'), tl and _rect(tl), items, hr or None, devs)
 
 else:
     def read(_):
