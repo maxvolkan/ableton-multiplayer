@@ -242,14 +242,24 @@ A._send = sent.append
 A._apply({'candidates': ['Serum']})
 assert sent[-1] == {'candidates': [[1, 'Bass', ['Serum']]]}, sent
 A._apply({'bounce': {'tracks': [1], 'range': 'song'}})
+import AbletonMultiplayer as _am
+_t = [1000.0]
+_am.time.time = lambda: _t[0]
+for _ in range(20):  # staged: one step per tick, 0.3 s apart
+    _t[0] += 0.5
+    A._tick()
+    if A._bounce.get('playing'):
+        break
 assert sent[-1]['bounce'] == 'recording', sent[-1]
 nt = sa.tracks[2]
 assert nt.name == 'Bass [bounce]' and nt.arm and nt.input_routing_type.display_name == 'Bass', nt.__dict__
 assert nt.input_routing_channel.display_name == 'Post Mixer' and nt.current_monitoring_state == 2
 assert sa.is_playing and sa.record_mode and not sa.tracks[0].arm and not sa.metronome
+_t[0] += 1
 A._tick()
 assert A._bounce  # still recording
 sa.current_song_time = 40.0  # past the song end
+_t[0] += 1
 A._tick()
 assert not A._bounce and not sa.is_playing and not sa.record_mode and sa.metronome and sa.tracks[0].arm
 assert nt.mute and not nt.arm and sent[-1]['bounce'] == 'done', sent[-1]

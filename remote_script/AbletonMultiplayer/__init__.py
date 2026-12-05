@@ -12,7 +12,7 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 9  # app tells the user to restart Ableton when this doesn't match
+VERSION = 10  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 NOT_HERE = ' (not installed)'  # placeholder rack standing in for a friend's plugin we don't have
@@ -605,15 +605,32 @@ class Multiplayer(ControlSurface):
         else:
             start, end = 0.0, max(getattr(s, 'last_event_time', 0.0), 4.0)
         b = {'loop': s.loop, 'metronome': s.metronome, 'pos': s.current_song_time, 'end': end, 'new': [],
-             'armed': [t for t in s.tracks if t.can_be_armed and t.arm]}
-        for t in b['armed']:
-            t.arm = False  # only the bounce tracks may record
-        for i in sorted(req['tracks'], reverse=True):  # bottom-up, so earlier indexes don't shift
-            src = s.tracks[i]
-            s.create_audio_track(i + 1)
-            nt = s.tracks[i + 1]
-            nt.name = src.name + BOUNCE_TAG
+             'armed': [t for t in s.tracks if t.can_be_armed and t.arm], 'steps': [], 'next': 0}
+        # One small step per tick with a pause between: setting up a track Live has only just created, in the same
+        # moment, crashed Live ("Memory corrupt") on the PC.
+        step = b['steps'].append
+
+        def disarm():
+            for t in b['armed']:
+                t.arm = False  # only the bounce tracks may record
+        step(disarm)
+        srcs = [s.tracks[i] for i in sorted(req['tracks'], reverse=True)]  # bottom-up: earlier indexes don't shift
+        for src in srcs:
+            step(lambda src=src: s.create_audio_track(list(s.tracks).index(src) + 1))
+
+        def find():
+            tracks = list(s.tracks)
+            b['new'] = [tracks[tracks.index(src) + 1] for src in srcs]
+            for src, nt in zip(srcs, b['new']):
+                nt.name = src.name + BOUNCE_TAG
+        step(find)
+
+        def route(k):
+            src, nt = srcs[k], b['new'][k]
             nt.input_routing_type = next(r for r in nt.available_input_routing_types if r.display_name == src.name)
+
+        def channel(k):
+            src, nt = srcs[k], b['new'][k]
             for want in ('Post Mixer', 'Post FX'):
                 ch = next((c for c in nt.available_input_routing_channels if c.display_name == want), None)
                 if ch is not None:
@@ -622,17 +639,39 @@ class Multiplayer(ControlSurface):
             for a, b_ in zip(nt.mixer_device.sends, src.mixer_device.sends):  # same reverb/delay feeds
                 a.value = b_.value
             nt.current_monitoring_state = 2  # off: record it, don't play it twice
-            nt.arm = True
-            b['new'].append(nt)
-        s.loop, s.metronome = False, False
-        s.current_song_time = start
-        s.record_mode = True
-        s.start_playing()
+
+        def arm(k):
+            b['new'][k].arm = True
+        for k in range(len(srcs)):
+            step(lambda k=k: route(k))
+            step(lambda k=k: channel(k))
+            step(lambda k=k: arm(k))
+
+        def go():
+            s.loop, s.metronome = False, False
+            s.current_song_time = start
+            s.record_mode = True
+            s.start_playing()
+            b['playing'] = True
+            self._send({'bounce': 'recording', 'secs': (end - start) * 60.0 / s.tempo, 'n': len(b['new'])})
+        step(go)
         self._bounce = b
-        self._send({'bounce': 'recording', 'secs': (end - start) * 60.0 / s.tempo, 'n': len(b['new'])})
 
     def _bounce_tick(self):
         s, b = self.song(), self._bounce
+        if b['steps']:
+            if time.time() < b['next']:
+                return
+            b['next'] = time.time() + 0.3
+            try:
+                b['steps'].pop(0)()
+            except Exception as e:
+                b['steps'] = []
+                self._bounce = None
+                for t in b['armed']:
+                    t.arm = True
+                self._send({'bounce': 'failed: %s' % e})
+            return
         if s.is_playing and s.current_song_time < b['end']:
             return
         s.stop_playing()
