@@ -12,7 +12,7 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 8  # app tells the user to restart Ableton when this doesn't match
+VERSION = 9  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 NOT_HERE = ' (not installed)'  # placeholder rack standing in for a friend's plugin we don't have
@@ -175,8 +175,12 @@ class Multiplayer(ControlSurface):
 
     def _param(self, key, p, where):
         def put(v):
-            if v[0] == p.name:  # guards against the two sets having drifted apart
-                p.value = max(p.min, min(p.max, v[1]))
+            q = p
+            if v[0] != p.name:  # other Live version orders this device's knobs differently: find it by name
+                sibs = getattr(getattr(p, 'canonical_parent', None), 'parameters', ())
+                q = next((x for x in sibs if x.name == v[0]), None)
+            if q is not None:
+                q.value = max(q.min, min(q.max, v[1]))
         self._reg[key] = (lambda: [p.name, p.value], put,
                           lambda: '%s › %s: %s' % (where(), p.name, p.str_for_value(p.value)))
         self._ranges[key] = [p.min, p.max]

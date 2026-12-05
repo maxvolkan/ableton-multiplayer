@@ -131,6 +131,15 @@ host.ready = True
 host.make_digest({'t0.c0': [4.0, snare, None], 't0.name': 'Bass', 's.tempo': 128.0})
 joiner.make_digest({'t0.c0': [4.0, path, None], 't0.name': 'Bass', 's.tempo': 128.0})
 assert host.mine[0] == joiner.mine[0], (host.mine, joiner.mine)
+# Knobs in a different order (other Live version) hash the same; knobs only one side has are marked benign.
+host.make_digest({'t1.d0.p0': ['Gain', 0.5], 't1.d0.p1': ['L On', 1.0], 't1.d0.p2': ['Fe Loop', 0.3]})
+joiner.make_digest({'t1.d0.p0': ['L On', 1.0], 't1.d0.p1': ['Gain', 0.5]})
+host.theirs = joiner.mine
+host.explain({'t1': joiner.mine_vals['t1']})
+host.prev_diff = {'t1'}
+host.compare()
+assert host.prev_diff == {'t1'} and (host.mine[0]['t1'], joiner.mine[0]['t1']) in host.benign
+host.mine = host.theirs = None
 # Cursor mapping: same track, different screens, zoom and scroll -> lands on the same track on the other side.
 def fake_layout(scroll, sc, x0):
     lanes, top = [], 150 - scroll

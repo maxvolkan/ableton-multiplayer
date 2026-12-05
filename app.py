@@ -40,8 +40,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 8  # must match VERSION in the Remote Script
-APP_VERSION = 17    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 9  # must match VERSION in the Remote Script
+APP_VERSION = 18    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -276,6 +276,7 @@ class App:
         self.again = False               # host: friend reconnected mid-transfer, do another pass for the gaps
         self.tunnel = None
         self.mine = self.theirs = None   # (digest, names) of each side's set
+        self.benign = set()              # (my hash, their hash) pairs that differ only by knobs one Live version lacks
         self.theirs_t = 0
         self.prev_diff = set()
         self.missing = {'You': [], 'Friend': []}
@@ -1125,6 +1126,8 @@ class App:
         groups = {}
         for k, v in vals.items():
             if not k.startswith('v.') and k not in ('s.play', 's.pos') and not k.endswith('.solo'):
+                if re.search(r'\.p\d+$', k) and isinstance(v, list):  # knobs by name: Live versions order them differently
+                    k = re.sub(r'p\d+$', 'p:' + str(v[0]), k)
                 groups.setdefault(k.split('.')[0], []).append([k, self.comparable(k, v)])
         self.mine_vals = {g: dict(items) for g, items in groups.items()}
         dig = {g: hashlib.md5(json.dumps(sorted(items)).encode()).hexdigest()[:12] for g, items in groups.items()}
@@ -1139,6 +1142,7 @@ class App:
         a, b = self.mine[0], self.theirs[0]
         diff = set(g for g in set(a) | set(b) if a.get(g) != b.get(g))
         sure = diff & self.prev_diff  # ignore mismatches that only exist mid-edit
+        sure = set(g for g in sure if (a.get(g), b.get(g)) not in self.benign)
         self.prev_diff = diff
         names = dict(self.theirs[1], **self.mine[1])
         tracks = lambda d: len([g for g in d if g[0] == 't'])
@@ -1158,9 +1162,12 @@ class App:
         self.dump('sync_diff.json', {g: {k: [mine.get(g, {}).get(k), tv.get(k)] for k in set(mine.get(g, {})) | set(tv)
                                          if mine.get(g, {}).get(k) != tv.get(k)} for g, tv in theirs.items()})
         names = self.mine[1] if self.mine else {}
-        for g, tv in theirs.items():
+        for g, tv in list(theirs.items()):
             mv = mine.get(g, {})
             keys = sorted(k for k in set(mv) | set(tv) if mv.get(k) != tv.get(k))
+            if keys and all(mv.get(k) is None or tv.get(k) is None for k in keys) and self.mine and self.theirs:
+                self.benign.add((self.mine[0].get(g), self.theirs[0].get(g)))  # only one side has those knobs
+                continue
             for k in keys[:3]:
                 short = lambda v: (json.dumps(v)[:40] + '…') if len(json.dumps(v)) > 40 else json.dumps(v)
                 self.log('Differs on %s: %s  you %s  friend %s' % (names.get(g, g), k, short(mv.get(k)),
