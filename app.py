@@ -42,7 +42,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 13  # must match VERSION in the Remote Script
-APP_VERSION = 24    # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 25    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -371,7 +371,8 @@ class App:
                 download(RELEASE + 'Ableton.Multiplayer.exe', exe + '.new')
                 os.replace(exe, exe + '.old')  # Windows lets a running exe be renamed, not overwritten
                 os.replace(exe + '.new', exe)
-                subprocess.Popen([exe])
+                # a fresh start, not a child of this one (whose unpacked files vanish when it exits)
+                subprocess.Popen([exe], env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'))
             else:
                 tmp = tempfile.mkdtemp()
                 download(RELEASE + 'Ableton-Multiplayer-mac.zip', os.path.join(tmp, 'a.zip'))
