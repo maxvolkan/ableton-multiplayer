@@ -6,12 +6,13 @@
 # From app: {"ops": [...], "set": {...}}  or  {"full": "push"|"digest"}
 import json
 import socket
+import time
 
 import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 5  # app tells the user to restart Ableton when this doesn't match
+VERSION = 6  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 
@@ -353,6 +354,28 @@ class Multiplayer(ControlSurface):
             obj = (obj.devices if part[0] == 'd' else obj.chains)[int(part[1:])]
         return obj
 
+    def _playhead(self, s):
+        """s.pos: where the playhead is. Sent when you click somewhere (stopped or playing) and with play/stop,
+        never for normal playback ticking forward or a loop wrapping around."""
+        def put(v):
+            self._pos_last = (v, time.time())  # so our own listener doesn't take this as a click and echo it
+            if abs(s.current_song_time - v) > 0.05:
+                s.current_song_time = v
+
+        def moved():
+            t, now = s.current_song_time, time.time()
+            last, then = getattr(self, '_pos_last', (t, now))
+            self._pos_last = (t, now)
+            if s.is_playing:
+                expect = last + (now - then) * s.tempo / 60.0
+                if abs(t - expect) < 0.5 or (s.loop and abs(t - s.loop_start) < 0.5):
+                    return  # just playing along, or looping
+            self._out.add('s.pos')
+        self._reg['s.pos'] = (lambda: round(s.current_song_time, 3), put,
+                              lambda: 'Song › Playhead: bar %d' % (int(s.current_song_time // 4) + 1))
+        s.add_current_song_time_listener(moved)
+        self._listeners.append((s.remove_current_song_time_listener, moved))
+
     def _trk(self, k):
         s = self.song()
         if k == 'm':
@@ -375,6 +398,7 @@ class Multiplayer(ControlSurface):
         self._listen(s, 'return_tracks')
         self._prop('s.tempo', s, 'tempo', song, 'Tempo')
         self._prop('s.play', s, 'is_playing', song, 'Playing')
+        self._playhead(s)
 
         def sel():
             v = s.view
@@ -564,7 +588,7 @@ class Multiplayer(ControlSurface):
         if msg.get('ops'):
             self._rebuild(False)
         vals = msg.get('set', {})
-        first = [k for k in vals if k.endswith('.smp')]
+        first = [k for k in vals if k.endswith('.smp') or k == 's.pos']  # playhead before play
         for batch in (first, [k for k in vals if not k.endswith('.smp')]):
             for k in batch:
                 r = self._reg.get(k)
@@ -575,7 +599,7 @@ class Multiplayer(ControlSurface):
                     self._known[k] = r[0]()
                 except Exception as e:
                     self.log_message('AbletonMultiplayer set %s failed: %r' % (k, e))
-            if batch is first and first:
+            if batch is first and any(k.endswith('.smp') for k in first):
                 self._rebuild(False)  # Simpler mode may have swapped its knobs; keys must point at the new ones
 
     # ---------- socket to helper app ----------
@@ -665,6 +689,8 @@ class Multiplayer(ControlSurface):
                 except Exception:
                     pass
         self._out.clear()
+        if 's.play' in vals and 's.pos' in self._reg:
+            vals['s.pos'] = self._known['s.pos'] = self._reg['s.pos'][0]()
         if vals or self._ops:
             self._send({'ops': self._ops, 'set': vals, 'info': info})
             self._ops = []

@@ -40,8 +40,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 5  # must match VERSION in the Remote Script
-APP_VERSION = 14    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 6  # must match VERSION in the Remote Script
+APP_VERSION = 15    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -377,7 +377,7 @@ class App:
         self.fix_btn = self.btn(self.sync_row, 'FIX', self.fix_sync)
         self.resend_btn = self.btn(self.sync_row, 'RE-SEND PROJECT', self.resend)
         self.warn_lbl = tk.Label(f, font=(MONO, 9), fg=ACC, bg=BG, wraplength=580, justify='left')
-        tk.Checkbutton(f, text='Play / stop together', variable=self.play_sync, command=self.save_play_sync,
+        tk.Checkbutton(f, text='Play / stop / playhead together', variable=self.play_sync, command=self.save_play_sync,
                        font=(MONO, 9), fg=DIM, bg=BG, activebackground=BG, activeforeground=FG,
                        selectcolor=BG, highlightthickness=0, bd=0).pack(side='bottom', anchor='w', pady=(8, 0))
 
@@ -482,7 +482,7 @@ class App:
             m.get('info', {}).pop(k, None)
 
     def private(self, k):
-        if k == 's.play':
+        if k in ('s.play', 's.pos'):  # transport and playhead: only with 'Play / stop together'
             return not self.cfg.get('play_sync')  # plain dict: read from network threads, tk vars can't be
         return k.endswith('.solo')
 
@@ -983,7 +983,7 @@ class App:
     def make_digest(self, vals):
         groups = {}
         for k, v in vals.items():
-            if not k.startswith('v.') and k != 's.play' and not k.endswith('.solo'):
+            if not k.startswith('v.') and k not in ('s.play', 's.pos') and not k.endswith('.solo'):
                 groups.setdefault(k.split('.')[0], []).append([k, self.comparable(k, v)])
         self.mine_vals = {g: dict(items) for g, items in groups.items()}
         dig = {g: hashlib.md5(json.dumps(sorted(items)).encode()).hexdigest()[:12] for g, items in groups.items()}

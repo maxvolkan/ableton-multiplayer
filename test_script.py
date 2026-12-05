@@ -73,7 +73,7 @@ class Track(Obj):
 class Song(Obj):
     def __init__(self):
         super().__init__(tracks=[Track('Drums'), Track('Bass')], return_tracks=[], master_track=Track('Main'),
-                         tempo=120.0, is_playing=False)
+                         tempo=120.0, is_playing=False, current_song_time=0.0, loop=False, loop_start=0.0)
         self.view = Obj(selected_track=self.tracks[0], selected_parameter=None)
 
     def create_midi_track(self, i):
@@ -205,5 +205,15 @@ B._reg['t0.d1.c0.d0.smp'] = (B._reg['t0.d1.c0.d0.smp'][0], swap_on_mode('', B._r
 B._apply({'set': vals})
 assert b_smp.playback_mode == 2 and b_smp.sample.gain == 0.5, (b_smp.playback_mode, b_smp.sample.gain)
 assert b_smp.parameters[1].value == 0.9, b_smp.parameters[1].value
+# 8. playhead: a click while stopped is sent; B starts playing from there
+sa, sb = A.song(), B.song()
+moved = [fn for _, fn in A._listeners if getattr(fn, '__name__', '') == 'moved'][0]
+A._out.clear()
+sa.current_song_time = 16.0
+moved()
+assert 's.pos' in A._out
+moved()  # playing along / no change while stopped would still count; that's fine, value-equal sends are dropped
+B._apply({'set': {'s.play': True, 's.pos': 16.0}})
+assert sb.current_song_time == 16.0 and sb.is_playing
 print(song_shape(B.song()))
 print('ok')
