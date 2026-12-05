@@ -40,7 +40,7 @@ with open_ws(url, max_size=None, ping_timeout=None) as ws:
                     print('you changed:', '; '.join(m.get('info', {}).values()))
 
     threading.Thread(target=listen, daemon=True).start()
-    send(t='hello', role='join', name=me, have=True)
+    send(t='hello', role='join', name=me, have=True, v=__import__('app').APP_VERSION)
     send(t='need_full')
     print('connected to', url, '- waiting for your set...')
     while not ranges:

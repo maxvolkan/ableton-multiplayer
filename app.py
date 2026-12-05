@@ -41,6 +41,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 3  # must match VERSION in the Remote Script
+APP_VERSION = 8     # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -423,6 +424,25 @@ class App:
         self.code_e.delete(0, 'end')
         self.code_e.insert(0, text)
 
+    def report(self, e):
+        """An error: once on screen, every time into errors.log, and to the friend's friend_errors.log."""
+        import traceback
+        tb = traceback.format_exc()
+        print(tb)
+        key = tb.strip().splitlines()[-2:]
+        first = key != getattr(self, 'last_err', None)
+        self.last_err = key
+        if first:
+            self.log('Error (v%d): %r' % (APP_VERSION, e))
+            stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+            try:
+                with open(os.path.join(APPDIR, 'errors.log'), 'a', encoding='utf-8') as fh:
+                    fh.write('%s v%d %s\n%s\n' % (stamp, APP_VERSION, platform.system(), tb))
+            except OSError:
+                pass
+            self.send({'t': 'err', 'name': self.me, 'v': APP_VERSION, 'os': platform.system(), 'tb': tb[-3000:]},
+                      block=False)
+
     def drop_play(self, m):
         """Play/stop stays on each computer unless 'Play / stop together' is ticked."""
         if not self.cfg.get('play_sync'):  # plain dict: read from network threads, tk vars can't be
@@ -552,7 +572,7 @@ class App:
 
     def hello(self, kind):
         self.send({'t': kind, 'role': self.role, 'name': self.me, 'have': self.got_project or self.role == 'host',
-                   'files': sorted(self.done_files)})
+                   'files': sorted(self.done_files), 'v': APP_VERSION})
         if self.missing['You']:
             self.send({'t': 'missing', 'list': self.missing['You']})
 
@@ -597,7 +617,10 @@ class App:
         if 'name' in m:
             self.peer, self.peer_t = m['name'], now
         if t in ('hello', 'hi'):
-            self.log('%s is here.' % m['name'])
+            self.log('%s is here (v%s).' % (m['name'], m.get('v', '?')))
+            if m.get('v') != APP_VERSION:
+                self.say('%s has v%s, you have v%d. Both need the newest version: Windows runs build.bat, '
+                         'Mac reopens run_mac.command.' % (m['name'], m.get('v', '?'), APP_VERSION))
             if t == 'hello':
                 self.hello('hi')
             if self.role == 'host':
@@ -657,6 +680,10 @@ class App:
                 self.to_local({'ops': m['ops'], 'set': walk(m['set'], self.path_in)})
         elif t == 'need_full' and self.role == 'host':
             self.to_local({'full': 'push'})
+        elif t == 'err':
+            with open(os.path.join(APPDIR, 'friend_errors.log'), 'a', encoding='utf-8') as fh:
+                fh.write('%s from %s (v%s, %s)\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), m['name'],
+                                                         m.get('v'), m.get('os'), m['tb']))
         elif t == 'vals?':
             mine = getattr(self, 'mine_vals', {})
             self.send({'t': 'vals', 'v': {g: mine.get(g, {}) for g in m['g']}})
@@ -1108,9 +1135,7 @@ class App:
         try:
             self.frame()
         except Exception as e:
-            import traceback
-            traceback.print_exc()  # shows in the Mac's Terminal window
-            self.log('Display hiccup: %r' % e)
+            self.report(e)
         self.root.after(16, self.tick)
 
     def frame(self):
@@ -1118,7 +1143,7 @@ class App:
             try:
                 self.q.get()()
             except Exception as e:
-                print('ui job failed:', repr(e))
+                self.report(e)
         now = time.time()
         dt, self.frame_t = min(now - self.frame_t, 0.1), now
         if self.local is None:
@@ -1128,7 +1153,7 @@ class App:
             ab = ('○ Restart Ableton to finish updating.', ACC)
         else:
             peer = self.peer if self.peer and now - self.peer_t < 15 else None
-            ab = ('● Ableton connected' + ('  with ' + peer if peer else ''), FG)
+            ab = ('● Ableton connected' + ('  with ' + peer if peer else '') + '   v%d' % APP_VERSION, FG)
         if ab != self.ab_text:
             self.ab_text = ab
             self.ab_lbl.config(text=ab[0], fg=ab[1])
@@ -1277,14 +1302,14 @@ class App:
         where = {'up': '  ↑ ABOVE', 'down': '  ↓ BELOW'}.get(c['edge'], '')
         cv.itemconfig('tag', text=name.upper() + (where or ('  IDLE' if idle else ('  DRAG' if c['drag'] else ''))))
         cv.coords('tag', lx + 5, ly + 2)
-        x1, y1, x2, y2 = cv.bbox('tag')
+        x1, y1, x2, y2 = cv.bbox('tag') or (0, 0, 0, 0)
         cv.coords('tagbg', lx, ly, x2 + 5, y2 + 2)
         cv.itemconfig('tagbg', fill=DIM if idle else c['color'])
         sel = c['sel'] if len(c['sel']) < 54 else c['sel'][:52] + '…'
         cv.itemconfig('sub', text=sel.upper())
         cv.coords('sub', lx + 5, y2 + 6)
         if sel:
-            a1, b1, a2, b2 = cv.bbox('sub')
+            a1, b1, a2, b2 = cv.bbox('sub') or (0, 0, 0, y2)
             cv.coords('subbg', lx, b1 - 2, a2 + 5, b2 + 2)
         else:
             cv.coords('subbg', 0, 0, 0, 0)
@@ -1292,7 +1317,7 @@ class App:
         if c['value'] and now - c['value_t'] < 2.5:  # what they just changed
             cv.itemconfig('val', text=c['value'].upper())
             cv.coords('val', lx + 5, b2 + 6)
-            a1, b1, a2, b3 = cv.bbox('val')
+            a1, b1, a2, b3 = cv.bbox('val') or (0, 0, 0, 0)
             cv.coords('valbg', lx, b1 - 2, a2 + 5, b3 + 2)
         else:
             cv.itemconfig('val', text='')
