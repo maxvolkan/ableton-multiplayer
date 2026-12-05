@@ -6,13 +6,14 @@
 # From app: {"ops": [...], "set": {...}}  or  {"full": "push"|"digest"}
 import json
 import socket
+import re
 import time
 
 import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 11  # app tells the user to restart Ableton when this doesn't match
+VERSION = 12  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 NOT_HERE = ' (not installed)'  # placeholder rack standing in for a friend's plugin we don't have
@@ -30,6 +31,15 @@ def ptr(o):
 
 def is_plugin(d):
     return 'Plugin' in d.class_name
+
+
+def driven(p):
+    """True while something other than a person sets this knob: its automation is playing, or a rack macro /
+    Max for Live modulator (LFO, Envelope Follower) controls it (Live greys it out)."""
+    try:
+        return int(p.automation_state) == 1 or not p.is_enabled
+    except Exception:
+        return False
 
 
 def dev_kind(d):
@@ -169,8 +179,16 @@ class Multiplayer(ControlSurface):
         getattr(obj, 'add_%s_listener' % prop)(fn)
         self._listeners.append((getattr(obj, 'remove_%s_listener' % prop), fn))
 
+    def _driven(self, key):
+        p = self._params.get(key)
+        return p is not None and driven(p)
+
     def _prop(self, key, obj, attr, where, label):
-        self._reg[key] = (lambda: getattr(obj, attr), lambda v: setattr(obj, attr, v),
+        def put(v):
+            if attr == 'name' and re.sub(r'^\d+[- ]', '', str(getattr(obj, attr))) == re.sub(r'^\d+[- ]', '', str(v)):
+                return  # '5-Bass' vs '6-Bass': Live numbers tracks by position; renaming would freeze the number
+            setattr(obj, attr, v)
+        self._reg[key] = (lambda: getattr(obj, attr), put,
                           lambda: '%s › %s: %s' % (where(), label, fmt(getattr(obj, attr))))
         self._listen(obj, attr, key)
 
@@ -180,12 +198,18 @@ class Multiplayer(ControlSurface):
             if v[0] != p.name:  # other Live version orders this device's knobs differently: find it by name
                 sibs = getattr(getattr(p, 'canonical_parent', None), 'parameters', ())
                 q = next((x for x in sibs if x.name == v[0]), None)
-            if q is not None:
+            if q is not None and not driven(q):  # setting it would switch my automation off / fight my macro
                 q.value = max(q.min, min(q.max, v[1]))
+
+        def changed():
+            if not driven(p):  # automation playing or a macro/LFO moving it: not a person's edit
+                self._out.add(key)
+        self._params[key] = p
         self._reg[key] = (lambda: [p.name, p.value], put,
                           lambda: '%s › %s: %s' % (where(), p.name, p.str_for_value(p.value)))
         self._ranges[key] = [p.min, p.max]
-        self._listen(p, 'value', key)
+        p.add_value_listener(changed)
+        self._listeners.append((p.remove_value_listener, changed))
 
     def _track(self, k, t):
         where = (lambda: 'Main') if k == 'm' else (lambda: t.name)
@@ -410,8 +434,9 @@ class Multiplayer(ControlSurface):
                 return  # we just took the friend's position
             if s.is_playing:
                 expect = last + (now - then) * s.tempo / 60.0
-                if abs(t - expect) < 2.0 or (s.loop and abs(t - s.loop_start) < 1.0):
+                if abs(t - expect) < 1.0 or (s.loop and abs(t - s.loop_start) < 1.0):
                     return  # just playing along (Live's updates are uneven), or looping
+            self._known.pop('s.pos', None)  # a click on the same spot as last time still counts
             self._out.add('s.pos')
         self._reg['s.pos'] = (lambda: round(s.current_song_time, 3), put,
                               lambda: 'Song › Playhead: bar %d' % (int(s.current_song_time // 4) + 1))
@@ -432,6 +457,7 @@ class Multiplayer(ControlSurface):
                 pass
         self._listeners = []
         self._reg = {}
+        self._params = {}     # key -> DeviceParameter, to tell automation/modulation apart from edits
         self._ranges = {}
         self._dirty = False
         s = self.song()
@@ -439,7 +465,22 @@ class Multiplayer(ControlSurface):
         self._listen(s, 'tracks')
         self._listen(s, 'return_tracks')
         self._prop('s.tempo', s, 'tempo', song, 'Tempo')
+        tempo_p = getattr(s.master_track.mixer_device, 'song_tempo', None)
+        if tempo_p is not None:
+            self._params['s.tempo'] = tempo_p  # tempo automation playing: not an edit
         self._prop('s.play', s, 'is_playing', song, 'Playing')
+        self._prop('s.num', s, 'signature_numerator', song, 'Time signature top')
+        self._prop('s.den', s, 'signature_denominator', song, 'Time signature bottom')
+        self._prop('s.loop', s, 'loop', song, 'Loop')
+        self._prop('s.lstart', s, 'loop_start', song, 'Loop start')
+        self._prop('s.llen', s, 'loop_length', song, 'Loop length')
+
+        def play(v):
+            if v and not s.is_playing:
+                s.continue_playing()  # from the position the friend just sent, not from my insert marker
+            elif not v and s.is_playing:
+                s.stop_playing()
+        self._reg['s.play'] = (self._reg['s.play'][0], play, self._reg['s.play'][2])
         self._playhead(s)
 
         def sel():
@@ -779,7 +820,7 @@ class Multiplayer(ControlSurface):
             vals, info = {}, {}
             skip = self._skip_prefixes(set(msg.get('skip', []))) if not push else ()
             for k, (g, _, d) in self._reg.items():
-                if any(k.startswith(p) for p in skip):
+                if any(k.startswith(p) for p in skip) or self._driven(k):
                     continue
                 try:
                     vals[k] = g()
@@ -800,14 +841,16 @@ class Multiplayer(ControlSurface):
             self._rebuild(False)
         vals = msg.get('set', {})
         first = [k for k in vals if k.endswith('.smp') or k == 's.pos']  # playhead before play
-        for batch in (first, [k for k in vals if not k.endswith('.smp')]):
+        for batch in (first, [k for k in vals if k not in first]):
             for k in batch:
                 r = self._reg.get(k)
-                if not r:
+                if not r or (k == 's.tempo' and self._driven(k)):  # my tempo automation is playing: leave it
                     continue
                 try:
                     r[1](vals[k])
-                    self._known[k] = r[0]()
+                    # Live starts/stops a moment later: remember what we were told, or that moment comes back
+                    # to the friend as 'I pressed play' (with my lagging position, dragging their playhead back)
+                    self._known[k] = vals[k] if k == 's.play' else r[0]()
                 except Exception as e:
                     self.log_message('AbletonMultiplayer set %s failed: %r' % (k, e))
                     if k not in getattr(self, '_told', set()):
@@ -900,7 +943,7 @@ class Multiplayer(ControlSurface):
         vals, info = {}, {}
         for k in self._out:
             r = self._reg.get(k)
-            if not r:
+            if not r or self._driven(k):  # e.g. tempo automation playing
                 continue
             try:
                 v = r[0]()

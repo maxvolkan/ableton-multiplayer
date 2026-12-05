@@ -8,9 +8,21 @@ import sys
 BASE_CONTROL_H = 19.0  # Ableton's control bar height at 100% zoom; ratio gives the UI scale
 
 
+STATES = r'(, (Armed|Soloed|Muted|Selected|Frozen|Folded|Unfolded|Deactivated))+$'
+
+
 def norm(name):
-    """Same track name on Windows and Mac: the Mac doubles the return letter ('A-A-Reverb')."""
-    return re.sub(r'^([A-L])-(?=-)', '', name)
+    """Same track name on Windows and Mac: the Mac doubles the return letter ('A-A-Reverb') and appends states
+    (', Armed'); Live's automatic track numbers ('5-Bass', '6 Bass') differ once the track lists differ."""
+    name = re.sub(STATES, '', name)
+    name = re.sub(r'^([A-L])-(?=\1-)', '', name)
+    return re.sub(r'^\d+[- ]', '', name)
+
+
+def head_h(lanes, ln):
+    """Height of a lane's own row: for a group (whose rect wraps its tracks on Windows) just its header."""
+    kids = [o['top'] for o in lanes if len(o['p']) > len(ln['p']) and o['p'][:len(ln['p'])] == ln['p']]
+    return min(kids) - ln['top'] if kids and min(kids) > ln['top'] else ln['h']
 
 
 def beats(label):
@@ -42,6 +54,15 @@ def _finish(win, panes, arr, tl, items, heads=None, devs=(), beat=None):
     """items: [(path, top, h, depth)] in track order. panes: {name: rect} of the window's main areas."""
     if not win:
         return None
+    merged = []
+    for it in items:  # the Mac lists a track's lanes as rows of their own: they belong to the track above
+        if it[0][-1].endswith('Lane Header'):
+            if merged:
+                p, top, _, d = merged[-1]
+                merged[-1] = (p, top, max(it[1] + it[2] - top, 1), d)
+            continue
+        merged.append(it)
+    items = merged
     if tl is None and arr and heads:  # Mac has no 'Timeline' element: the lanes sit left of the track headers
         tl = (arr[0], heads[1], heads[0], heads[3])
     lanes, full, leaf = [], {}, {}
@@ -55,8 +76,8 @@ def _finish(win, panes, arr, tl, items, heads=None, devs=(), beat=None):
         pinned_from = top_level[k]
     for i, (path, top, h, _) in enumerate(items):
         o = full.get(path, 0)
-        lo = leaf.get(path[-1], 0)
-        full[path], leaf[path[-1]] = o + 1, lo + 1
+        lo = leaf.get(norm(path[-1]), 0)
+        full[path], leaf[norm(path[-1])] = o + 1, lo + 1
         lanes.append({'p': path, 'o': o, 'lo': lo, 'top': top, 'h': h, 'pinned': i >= pinned_from})
     pinned_top = min([ln['top'] for ln in lanes if ln['pinned']] or [tl[3] if tl else 0])
     control = panes.get('Control')

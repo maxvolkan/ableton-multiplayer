@@ -23,6 +23,9 @@ class Obj:
 def param(name, v=0.0):
     p = Obj(name=name, value=v, min=0.0, max=1.0)
     p.str_for_value = lambda x: '%.2f' % x
+    p.listeners = []
+    p.add_value_listener = p.listeners.append
+    p.remove_value_listener = lambda fn: fn in p.listeners and p.listeners.remove(fn)
     return p
 
 
@@ -74,7 +77,8 @@ class Song(Obj):
     def __init__(self):
         super().__init__(tracks=[Track('Drums'), Track('Bass')], return_tracks=[], master_track=Track('Main'),
                          tempo=120.0, is_playing=False, current_song_time=0.0, loop=False, loop_start=0.0,
-                         loop_length=8.0, last_event_time=32.0, metronome=True, record_mode=False)
+                         loop_length=8.0, last_event_time=32.0, metronome=True, record_mode=False,
+                         signature_numerator=4, signature_denominator=4)
         self.view = Obj(selected_track=self.tracks[0], selected_parameter=None)
 
     def start_playing(self):
@@ -82,6 +86,9 @@ class Song(Obj):
 
     def stop_playing(self):
         self.is_playing = False
+
+    def continue_playing(self):
+        self.is_playing = True
 
     def create_midi_track(self, i):
         t = Track('MIDI')
@@ -226,8 +233,22 @@ sa.current_song_time = 16.0
 moved()
 assert 's.pos' in A._out
 moved()  # playing along / no change while stopped would still count; that's fine, value-equal sends are dropped
+sb.is_playing = False
 B._apply({'set': {'s.play': True, 's.pos': 16.0}})
 assert sb.current_song_time == 16.0 and sb.is_playing
+B._out.add('s.play')  # Live then reports 'playing' on B: that must not go back to A as a press of play
+sent_b = []
+B._send = sent_b.append
+B._tick()
+assert not any('s.play' in m.get('set', {}) for m in sent_b), sent_b
+B._apply({'set': {'s.play': False, 's.pos': 20.0}})
+assert not sb.is_playing
+# clicking the same spot again is sent again
+A._known['s.pos'] = 16.0
+A._out.clear()
+sa.current_song_time = 16.0
+moved()
+assert 's.pos' in A._out and 's.pos' not in A._known
 # 9. bounce: Bass uses a plugin the friend lacks -> a muted-here audio track records under it, then all restored
 sa = A.song()
 bass = sa.tracks[1]
@@ -276,6 +297,38 @@ B._apply({'ops': [{'op': 'dev+', 't': 't1', 'i': 0, 'kind': 'plugin', 'plugin': 
 assert b_bass.devices[0].class_display_name == 'Instrument Rack' and b_bass.devices[0].name == 'Serum (not installed)'
 assert any('not installed here' in str(m.get('failed', '')) for m in told), told
 assert B._skip_prefixes(set()) == ['t1.d0.'], B._skip_prefixes(set())
+# 12. automation playing / macro-driven knobs: not sent, not overwritten, not in the sync check
+A._rebuild(push=True)
+key = 't0.d1.c0.d1.p1'
+kp = A._params[key]
+kp.automation_state, kp.is_enabled = 1, True
+A._out.clear()
+kp.value = 0.2
+assert kp.listeners
+for fn in kp.listeners:
+    fn()
+assert key not in A._out, 'automation playback was sent as an edit'
+kp.automation_state = 0
+for fn in kp.listeners:
+    fn()
+assert key in A._out, 'a real edit was not sent'
+kp.automation_state = 1
+A._reg[key][1]([kp.name, 0.9])
+assert kp.value == 0.2, 'friend overwrote my playing automation'
+kp.automation_state, kp.is_enabled = 0, False  # a macro drives it
+assert A._driven(key)
+kp.is_enabled = True
+assert not A._driven(key)
+# 13. Live's automatic track numbers are not renames; real renames still apply
+t0 = B.song().tracks[0]
+t0.name = '1-Drums'
+B._rebuild(push=False)
+B._apply({'set': {'t0.name': '2-Drums'}})
+assert t0.name == '1-Drums', t0.name
+B._apply({'set': {'t0.name': 'Kicks'}})
+assert t0.name == 'Kicks', t0.name
+B._apply({'set': {'s.num': 3, 's.lstart': 8.0}})
+assert B.song().signature_numerator == 3 and B.song().loop_start == 8.0
 # 11. track- only deletes the track the friend deleted (by name), wherever it sits now
 sb = B.song()
 n0 = [t.name for t in sb.tracks]

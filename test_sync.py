@@ -11,6 +11,7 @@ import tkinter as tk
 
 os.environ['AMP_LOCAL'] = '1'
 import app  # noqa: E402
+import layout  # noqa: E402
 
 for bad in ('../x', 'a/../../x', 'C:/x', '/etc/passwd', '\\\\srv\\x'):
     try:
@@ -178,6 +179,30 @@ assert b.from_space(json.loads(json.dumps(m)), (0, 0, 2560, 1440))[2] == 'left'
 a.lay.pop('beat'), b.lay.pop('beat')
 a.lay['t'] = time.time() - 5
 assert 'lane' not in a.to_space(400 + 450, snare_a['top'] + 10, (0, 0, 1920, 1080))  # stale: no lane claims
+# The Mac's own quirks: lanes as separate rows, ', Armed' in names, other auto numbers; group header rows.
+mac = layout._finish((0, 0, 1500, 900), {}, (400, 100, 1400, 800), (400, 150, 1200, 800),
+                     [(('tonal',), 150, 34, 0), (('Automation Lane Header',), 185, 51, 0),
+                      (('5-Keys, Armed',), 238, 17, 0), (('Automation Lane Header',), 256, 68, 0),
+                      (('Main',), 760, 17, 0)])
+assert [(l['p'][-1], l['top'], l['h']) for l in mac['lanes']] == [('tonal', 150, 86), ('5-Keys, Armed', 238, 86),
+                                                                   ('Main', 760, 17)], mac['lanes']
+pc = layout._finish((0, 0, 1920, 1080), {}, (400, 100, 1600, 900), (400, 150, 1300, 900),
+                    [(('tonal',), 150, 400, 0), (('tonal', '6 Keys'), 238, 88, 1), (('Main',), 860, 19, 0)])
+saved_lay = a.lay, b.lay
+a.lay, b.lay = dict(mac, t=time.time()), dict(pc, t=time.time())
+m = a.to_space(600, 238 + 43, (0, 0, 1500, 900))  # middle of the Mac's Keys track
+x, y, edge = b.from_space(json.loads(json.dumps(m)), (0, 0, 1920, 1080))
+assert edge is None and abs(y - (238 + 44)) < 1e-6, (m, y)
+m = a.to_space(600, 150 + 43, (0, 0, 1500, 900))  # middle of the Mac's group header row
+y = b.from_space(json.loads(json.dumps(m)), (0, 0, 1920, 1080))[1]
+assert abs(y - (150 + 44)) < 1e-6, (m, y)  # middle of the PC's header (88 tall), not of the whole group (400)
+# Over the bar ruler (above the lanes): left/right still by beat
+a.lay['beat'], b.lay['beat'] = (400, 0.0, 10.0), (400, 0.0, 20.0)
+a.lay['panes'], b.lay['panes'] = {'Arrangement': (400, 100, 1400, 800)}, {'Arrangement': (400, 100, 1600, 900)}
+m = a.to_space(500, 120, (0, 0, 1500, 900))
+x, y, edge = b.from_space(json.loads(json.dumps(m)), (0, 0, 1920, 1080))
+assert abs(x - 600) < 1e-6 and edge is None, (m, x)
+a.lay, b.lay = saved_lay
 # A friend's cursor actually draws (it crashed when measuring hidden labels).
 host.ableton_rect = lambda: (0, 0, 1920, 1080)
 host.lay = dict(fake_layout(0, 1.0, 400), t=time.time())

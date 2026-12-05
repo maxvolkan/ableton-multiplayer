@@ -40,8 +40,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 11  # must match VERSION in the Remote Script
-APP_VERSION = 20    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 12  # must match VERSION in the Remote Script
+APP_VERSION = 21    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -160,6 +160,9 @@ def safe_rel(rel):
     if rel.startswith(('/', '\\')) or any(p in ('', '.', '..') or ':' in p for p in parts):
         raise ValueError('refusing path %r' % rel)
     return os.path.join(*parts)
+
+
+TRANSPORT = ('s.play', 's.pos', 's.loop', 's.lstart', 's.llen')
 
 
 def walk(obj, fn):
@@ -494,7 +497,7 @@ class App:
             m.get('info', {}).pop(k, None)
 
     def private(self, k):
-        if k in ('s.play', 's.pos'):  # transport and playhead: only with 'Play / stop together'
+        if k in TRANSPORT:  # transport, playhead and loop: only with 'Play / stop together'
             return not self.cfg.get('play_sync')  # plain dict: read from network threads, tk vars can't be
         return k.endswith('.solo')
 
@@ -1109,6 +1112,8 @@ class App:
         v = walk(v, self.path_key)
         if re.match(r'^r\d+\.name$', k) and isinstance(v, str):
             v = re.sub(r'^([A-L]-)+', '', v)
+        if re.match(r'^t\d+\.name$', k) and isinstance(v, str):
+            v = re.sub(r'^\d+[- ]', '', v)  # Live renumbers '5-Bass' by position
         if k.endswith('.arr') and isinstance(v, list):
             v = [[c[0], None if c[2] else c[1]] + c[2:] for c in v]
         elif re.search(r'\.c\d+$', k) and isinstance(v, list) and v[1]:
@@ -1125,7 +1130,7 @@ class App:
     def make_digest(self, vals):
         groups = {}
         for k, v in vals.items():
-            if not k.startswith('v.') and k not in ('s.play', 's.pos') and not k.endswith('.solo'):
+            if not k.startswith('v.') and k not in TRANSPORT and not k.endswith('.solo'):
                 if re.search(r'\.p\d+$', k) and isinstance(v, list):  # knobs by name: Live versions order them differently
                     k = re.sub(r'p\d+$', 'p:' + str(v[0]), k)
                 groups.setdefault(k.split('.')[0], []).append([k, self.comparable(k, v)])
@@ -1272,22 +1277,18 @@ class App:
             hits = [ln for ln in L['lanes'] if ln['pinned'] == pinned and ln['top'] <= py < ln['top'] + ln['h']]
             if hits:
                 ln = max(hits, key=lambda ln: len(ln['p']))  # innermost: a track, not the group around it
-                group = any(o['p'][:len(ln['p'])] == ln['p'] and len(o['p']) > len(ln['p']) for o in L['lanes'])
                 m['lane'] = [ln['p'], ln['o'], ln['lo']]
-                if group:  # group header row: fixed height, so UI units
-                    m['ly'] = (py - ln['top']) / sc
-                else:      # track lanes can be resized differently on each side: use the fraction
-                    m['fy'] = (py - ln['top']) / ln['h']
+                m['fy'] = (py - ln['top']) / max(layout.head_h(L['lanes'], ln), 1)  # fraction of its own row
                 hd = L.get('heads')
                 if px < tl[2]:
                     m['xf'] = (px - tl[0]) / (tl[2] - tl[0])
-                    if L.get('beat'):  # the beat under the cursor: right at any zoom and scroll
-                        x0, b0, ppb = L['beat']
-                        m['xb'] = b0 + (px - x0) / ppb
                 elif hd and px < hd[2]:  # track name column (its width differs per computer)
                     m['xh'] = (px - hd[0]) / max(hd[2] - hd[0], 1)
                 else:      # mixer strip on the right: measured from the right edge
                     m['xr'] = (arr[2] - px) / sc
+        if fresh and tl and L.get('beat') and tl[0] <= px < tl[2] and arr and arr[1] <= py < arr[3]:
+            x0, b0, ppb = L['beat']  # the beat under the cursor (lanes and the bar ruler): right at any zoom/scroll
+            m['xb'] = b0 + (px - x0) / ppb
         for i, (name, r) in enumerate(L.get('devs', [])):
             if r[0] <= px < r[2] and r[1] <= py < r[3]:
                 m.update(dev=[i, name], ddx=(px - r[0]) / sc, ddy=(py - r[1]) / sc)
@@ -1315,16 +1316,12 @@ class App:
                             m.pop('fy', None)
                         break
                 if ln:
-                    y = ln['top'] + (m['fy'] * ln['h'] if 'fy' in m else min(m.get('ly', 0) * sc, ln['h'] - 1))
+                    hh = layout.head_h(L['lanes'], ln)
+                    y = ln['top'] + (m['fy'] * hh if 'fy' in m else min(m.get('ly', 0) * sc, hh - 1))
                     hd = L.get('heads')
                     edge = None
                     if 'xb' in m and L.get('beat'):
-                        x0, b0, ppb = L['beat']
-                        x = x0 + (m['xb'] - b0) * ppb
-                        if x < tl[0]:
-                            x, edge = tl[0] + 4, 'left'
-                        elif x > tl[2] - 4:
-                            x, edge = tl[2] - 4, 'right'
+                        x, edge = self.beat_x(m['xb'], L)
                     elif 'xf' in m:
                         x = tl[0] + m['xf'] * (tl[2] - tl[0])
                     elif 'xh' in m and hd:
@@ -1347,9 +1344,24 @@ class App:
                     r = hit[1]
                     return min(r[0] + m['ddx'] * sc, r[2] - 2), min(r[1] + m['ddy'] * sc, r[3] - 2), None
             r = L['panes'].get(m.get('pane'))
+            if r and m.get('pane') == 'Arrangement' and 'xb' in m and L.get('beat') and tl:  # over the bar ruler
+                x, edge = self.beat_x(m['xb'], L)
+                return x, min(r[1] + m['dy'] * sc, r[3] - 2), edge
             if r:
                 return min(r[0] + m['dx'] * sc, r[2] - 2), min(r[1] + m['dy'] * sc, r[3] - 2), None
         return rect[0] + m['x'] * (rect[2] - rect[0]), rect[1] + m['y'] * (rect[3] - rect[1]), None
+
+    @staticmethod
+    def beat_x(beat, L):
+        """A beat -> x on my screen, held at the timeline's edge (with which side) when it's scrolled out of view."""
+        x0, b0, ppb = L['beat']
+        tl = L['tl']
+        x = x0 + (beat - b0) * ppb
+        if x < tl[0]:
+            return tl[0] + 4, 'left'
+        if x > tl[2] - 4:
+            return tl[2] - 4, 'right'
+        return x, None
 
     def show_cursor(self, c, on):
         # Never hide/show the window itself: re-showing it every frame made macOS pull our app to the front
