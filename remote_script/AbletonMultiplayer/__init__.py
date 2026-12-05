@@ -13,12 +13,21 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 12  # app tells the user to restart Ableton when this doesn't match
+VERSION = 13  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 NOT_HERE = ' (not installed)'  # placeholder rack standing in for a friend's plugin we don't have
 PLACEHOLDER = {1: 'Instrument Rack', 2: 'Audio Effect Rack', 4: 'MIDI Effect Rack'}
 BOUNCE_TAG = ' [bounce]'  # a bounced track is named '<source> [bounce]' and sits right under its source
+
+
+def bare(name):
+    """A track name without Live's automatic number ('5-Bass', '6 Bass' -> 'Bass'): it changes with position."""
+    return re.sub(r'^\d+[- ]', '', name)
+
+
+def bounce_of(t, src):
+    return t.name.endswith(BOUNCE_TAG) and bare(t.name[:-len(BOUNCE_TAG)]) == bare(src.name)
 
 
 def create_instance(c_instance):
@@ -114,11 +123,12 @@ def caps():
 
 def note_list(clip):
     ns = clip.get_notes_extended(0, 128, 0.0, BIG)
-    return sorted([n.pitch, n.start_time, n.duration, n.velocity, n.mute] for n in ns)
+    # rounded: Live stores times as binary floats, and a note re-created on the other side can differ in the last digit
+    return sorted([n.pitch, round(n.start_time, 4), round(n.duration, 4), round(n.velocity, 2), n.mute] for n in ns)
 
 
 def set_notes(clip, notes):
-    if note_list(clip) == sorted(notes):
+    if note_list(clip) == sorted([p, round(s, 4), round(d, 4), round(v, 2), m] for p, s, d, v, m in notes):
         return
     clip.remove_notes_extended(0, 128, 0.0, BIG)
     spec = Live.Clip.MidiNoteSpecification
@@ -215,7 +225,7 @@ class Multiplayer(ControlSurface):
         where = (lambda: 'Main') if k == 'm' else (lambda: t.name)
         if k != 'm':
             for attr in ('mute', 'solo', 'name'):
-                if attr == 'mute' and k[0] == 't' and (t.name.endswith(BOUNCE_TAG) or t.name in self._bounce_srcs):
+                if attr == 'mute' and k[0] == 't' and (t.name.endswith(BOUNCE_TAG) or bare(t.name) in self._bounce_srcs):
                     continue  # bounced track or its source: each computer mutes the one it can't/needn't play
                 self._prop('%s.%s' % (k, attr), t, attr, where, attr.title())
         mx = t.mixer_device
@@ -305,13 +315,20 @@ class Multiplayer(ControlSurface):
                 if slot.has_clip:
                     slot.delete_clip()
                 return
+            if slot.has_clip:  # a different clip took this slot (MIDI <-> audio, other sample): replace it
+                c = slot.clip
+                if c.is_midi_clip != (not v[1]) or (v[1] and clip_file(c) != v[1]):
+                    slot.delete_clip()
             if not slot.has_clip:
                 if v[1]:
                     slot.create_audio_clip(v[1])
                 else:
                     slot.create_clip(v[0])
-            if v[2] is not None and slot.clip.is_midi_clip:
-                set_notes(slot.clip, v[2])
+            c = slot.clip
+            if c.is_midi_clip and abs(c.length - v[0]) > 1e-3:
+                c.loop_end = c.loop_start + v[0]  # its loop got longer/shorter
+            if v[2] is not None and c.is_midi_clip:
+                set_notes(c, v[2])
 
         def desc():
             v = get()
@@ -323,11 +340,12 @@ class Multiplayer(ControlSurface):
         self._listen(slot, 'has_clip')
         if slot.has_clip and slot.clip.is_midi_clip:
             self._listen(slot.clip, 'notes', key)
+            self._listen(slot.clip, 'loop_end', key)
 
     def _arrangement(self, key, t):
         # Whole track's arrangement as one value: [[start, length, file, notes], ...]
-        def ident(start, length, f):
-            return (start, f) if f else (start, length)
+        def ident(start, length, f):  # rounded: a clip Live re-creates can be off in the last digit
+            return (round(start, 3), f) if f else (round(start, 3), round(length, 3))
 
         def get():
             return sorted([c.start_time, c.length, clip_file(c), clip_notes(c)] for c in t.arrangement_clips)
@@ -496,7 +514,7 @@ class Multiplayer(ControlSurface):
 
         tracks = list(s.tracks)
         all_t = tracks + list(s.return_tracks) + [s.master_track]
-        self._bounce_srcs = set(t.name[:-len(BOUNCE_TAG)] for t in tracks if t.name.endswith(BOUNCE_TAG))
+        self._bounce_srcs = set(bare(t.name[:-len(BOUNCE_TAG)]) for t in tracks if t.name.endswith(BOUNCE_TAG))
         keys = (['t%d' % i for i in range(len(tracks))] +
                 ['r%d' % i for i in range(len(s.return_tracks))] + ['m'])
         for k, t in zip(keys, all_t):
@@ -632,7 +650,7 @@ class Multiplayer(ControlSurface):
         for i, t in enumerate(tracks):
             if t.name.endswith(BOUNCE_TAG) or t.is_foldable:
                 continue
-            if i + 1 < len(tracks) and tracks[i + 1].name == t.name + BOUNCE_TAG:
+            if i + 1 < len(tracks) and bounce_of(tracks[i + 1], t):
                 continue  # already bounced
             used = sorted(set(d.name for d in all_devices(t) if is_plugin(d) and d.name in names))
             if used:
@@ -665,12 +683,14 @@ class Multiplayer(ControlSurface):
             tracks = list(s.tracks)
             b['new'] = [tracks[tracks.index(src) + 1] for src in srcs]
             for src, nt in zip(srcs, b['new']):
-                nt.name = src.name + BOUNCE_TAG
+                nt.name = bare(src.name) + BOUNCE_TAG
         step(find)
 
         def route(k):
             src, nt = srcs[k], b['new'][k]
-            nt.input_routing_type = next(r for r in nt.available_input_routing_types if r.display_name == src.name)
+            types = list(nt.available_input_routing_types)
+            nt.input_routing_type = (next((r for r in types if getattr(r, 'attached_object', None) == src), None) or
+                                     next(r for r in types if r.display_name == src.name))  # same name twice: wrong one
 
         def channel(k):
             src, nt = srcs[k], b['new'][k]
@@ -744,7 +764,7 @@ class Multiplayer(ControlSurface):
         tracks = list(self.song().tracks)
         for i, t in enumerate(tracks[1:], 1):
             src = tracks[i - 1]
-            if ptr(t) in self._paired or t.name != src.name + BOUNCE_TAG or not t.arrangement_clips:
+            if ptr(t) in self._paired or not bounce_of(t, src) or not t.arrangement_clips:
                 continue
             self._paired.add(ptr(t))
             if self._missing_here(src):

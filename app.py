@@ -40,8 +40,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 12  # must match VERSION in the Remote Script
-APP_VERSION = 21    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 13  # must match VERSION in the Remote Script
+APP_VERSION = 22    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')

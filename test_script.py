@@ -329,6 +329,31 @@ B._apply({'set': {'t0.name': 'Kicks'}})
 assert t0.name == 'Kicks', t0.name
 B._apply({'set': {'s.num': 3, 's.lstart': 8.0}})
 assert B.song().signature_numerator == 3 and B.song().loop_start == 8.0
+# 14. arrangement MIDI clip: Live re-creates it with a length off in the last digit; notes must still land
+class Clip(Obj):
+    def __init__(self, start, length):
+        super().__init__(start_time=start, length=length + 1e-9, is_midi_clip=True, notes=[], loop_start=0.0)
+
+    def get_notes_extended(self, *a):
+        return [Obj(pitch=p, start_time=st, duration=d, velocity=v, mute=m) for p, st, d, v, m in self.notes]
+
+    def remove_notes_extended(self, *a):
+        self.notes = []
+
+    def add_new_notes(self, specs):
+        self.notes += [[n.pitch, n.start_time + 1e-9, n.duration, n.velocity, n.mute] for n in specs]
+
+
+AbletonMultiplayer.Live.Clip.MidiNoteSpecification = lambda **kw: Obj(**kw)
+tb = B.song().tracks[0]
+tb.create_midi_clip = lambda start, length: tb.arrangement_clips.append(Clip(start, length))
+tb.delete_clip = tb.arrangement_clips.remove
+B._rebuild(push=False)
+want = [[96.0, 7.2787, None, [[60, 0.3485, 0.3405, 100.0, False]]]]
+B._reg['t0.arr'][1](want)
+first = tb.arrangement_clips[0]
+B._reg['t0.arr'][1](want)  # again: same clip kept, notes there
+assert tb.arrangement_clips == [first] and len(first.notes) == 1, (tb.arrangement_clips, first.notes)
 # 11. track- only deletes the track the friend deleted (by name), wherever it sits now
 sb = B.song()
 n0 = [t.name for t in sb.tracks]
