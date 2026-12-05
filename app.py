@@ -40,8 +40,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 3  # must match VERSION in the Remote Script
-APP_VERSION = 12    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 4  # must match VERSION in the Remote Script
+APP_VERSION = 13    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -775,9 +775,11 @@ class App:
 
     def show_changes(self, who, m):
         for op in m.get('ops', []):
+            inside = ' (in a rack)' if '.c' in op.get('t', '') else ''
             text = {'track+': 'Added a track', 'track-': 'Deleted track %d' % (op.get('i', 0) + 1),
-                    'dev+': 'Added %s to %s' % (op.get('name'), op.get('track')),
-                    'dev-': 'Removed a device'}.get(op['op'], op['op'])
+                    'dev+': 'Added %s%s' % (op.get('name'), (' to ' + op['track']) if op.get('track') else inside),
+                    'dev-': 'Removed a device' + inside, 'chain+': 'Added a rack chain',
+                    'chain-': 'Removed a rack chain'}.get(op['op'], op['op'])
             self.ui(self.add_feed, who, None, text)
         for k, text in m.get('info', {}).items():
             if k != 'v.sel':
@@ -923,6 +925,7 @@ class App:
             self.return_names(m['set'])
         if 'hello' in m:
             self.script_ver = m['hello']
+            self.dump('live_caps.json', m.get('caps'))
             return
         if 'missing' in m:
             self.missing['You'] = m['missing']

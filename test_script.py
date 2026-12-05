@@ -1,0 +1,173 @@
+# Offline check of the Remote Script's rack sync: a fake Live API, two script instances, and the rule that
+# whatever structure edit A makes (devices, racks, chains, nested devices) B ends up with after applying A's ops.
+# Run: python test_script.py   -> prints ok
+import itertools
+import sys
+import types
+
+ids = itertools.count(1)
+
+
+class Obj:
+    """Any Live object: unique _live_ptr, and add_/remove_*_listener for every property."""
+    def __init__(self, **kw):
+        self._live_ptr = next(ids)
+        self.__dict__.update(kw)
+
+    def __getattr__(self, name):
+        if name.startswith(('add_', 'remove_')) and name.endswith('_listener'):
+            return lambda fn: None
+        raise AttributeError(name)
+
+
+def param(name, v=0.0):
+    p = Obj(name=name, value=v, min=0.0, max=1.0)
+    p.str_for_value = lambda x: '%.2f' % x
+    return p
+
+
+def mixer():
+    return Obj(volume=param('Volume', .85), panning=param('Pan', .5), sends=[])
+
+
+class Chain(Obj):
+    def __init__(self, parent, name='Chain'):
+        super().__init__(devices=[], name=name, mute=False, solo=False, mixer_device=mixer(), in_note=36,
+                         canonical_parent=parent)
+
+    def insert_device(self, name, i):
+        self.devices.insert(i, make(name, self))
+
+    def delete_device(self, i):
+        del self.devices[i]
+
+
+class Device(Obj):
+    def __init__(self, cls, display, parent, rack=False):
+        super().__init__(class_name=cls, class_display_name=display, name=display, canonical_parent=parent,
+                         parameters=[param('Device On', 1.0), param('A'), param('B')], can_have_chains=rack,
+                         chains=[], sample=None)
+
+    def insert_chain(self, i):
+        self.chains.insert(i, Chain(self))
+
+    def delete_chain(self, i):
+        del self.chains[i]
+
+
+def make(name, parent):
+    return Device({'Drum Rack': 'DrumGroupDevice', 'Instrument Rack': 'InstrumentGroupDevice',
+                   'Simpler': 'OriginalSimpler'}.get(name, name.replace(' ', '')), name, parent,
+                  rack=name.endswith('Rack'))
+
+
+class Track(Obj):
+    def __init__(self, name):
+        super().__init__(devices=[], name=name, mute=False, solo=False, mixer_device=mixer(), is_foldable=False,
+                         clip_slots=[], arrangement_clips=[], has_midi_input=True)
+
+    insert_device = Chain.insert_device
+    delete_device = Chain.delete_device
+
+
+class Song(Obj):
+    def __init__(self):
+        super().__init__(tracks=[Track('Drums'), Track('Bass')], return_tracks=[], master_track=Track('Main'),
+                         tempo=120.0, is_playing=False)
+        self.view = Obj(selected_track=self.tracks[0], selected_parameter=None)
+
+    def create_midi_track(self, i):
+        self.tracks.insert(i, Track('MIDI'))
+
+    create_audio_track = create_midi_track
+
+    def delete_track(self, i):
+        del self.tracks[i]
+
+
+# fake Live + _Framework so the real script imports
+live = types.ModuleType('Live')
+for mod, cls in (('Track', Track), ('Chain', Chain), ('RackDevice', Device), ('Song', Song),
+                 ('SimplerDevice', Device), ('DrumChain', Chain), ('Clip', Obj), ('Application', Obj)):
+    setattr(live, mod, types.SimpleNamespace(**{mod: cls}))
+sys.modules['Live'] = live
+fw = types.ModuleType('_Framework')
+cs = types.ModuleType('_Framework.ControlSurface')
+
+
+class ControlSurface:
+    def __init__(self, c):
+        self._song = c
+
+    def song(self):
+        return self._song
+
+    def log_message(self, *a):
+        print('  live log:', *a)
+
+
+cs.ControlSurface = ControlSurface
+sys.modules['_Framework'], sys.modules['_Framework.ControlSurface'] = fw, cs
+sys.path.insert(0, 'remote_script')
+from AbletonMultiplayer import Multiplayer  # noqa: E402
+
+
+def shape(holder):
+    out = []
+    for d in holder.devices:
+        out.append([d.class_display_name] + ([[c.in_note, shape(c)] for c in d.chains] if d.can_have_chains else []))
+    return out
+
+
+def song_shape(s):
+    return [[t.name, shape(t)] for t in s.tracks]
+
+
+A, B = Multiplayer(Song()), Multiplayer(Song())
+for x in (A, B):
+    x._rebuild(push=True)
+
+
+def sync(edit):
+    edit(A.song())
+    A._rebuild(push=True)
+    ops, A._ops = A._ops, []
+    vals = {k: r[0]() for k, r in A._reg.items() if not k.startswith('v.')}
+    B._apply({'ops': ops, 'set': vals})
+    assert song_shape(A.song()) == song_shape(B.song()), (ops, song_shape(A.song()), song_shape(B.song()))
+    return ops
+
+
+# 1. drop a Drum Rack on Drums, then give it two pads with a Simpler each (one edit = one tick)
+def kit(s):
+    t = s.tracks[0]
+    t.insert_device('Drum Rack', 0)
+    rack = t.devices[0]
+    for note in (36, 38):
+        rack.insert_chain(len(rack.chains))
+        rack.chains[-1].in_note = note
+        rack.chains[-1].insert_device('Simpler', 0)
+
+
+sync(kit)
+# 2. add an effect inside the second pad, after its Simpler (a nested edit, not a top-level one)
+ops = sync(lambda s: s.tracks[0].devices[0].chains[1].insert_device('Saturator', 1))
+assert [o['op'] for o in ops] == ['dev+'] and ops[0]['t'] == 't0.d0.c1', ops
+# 3. a device before the rack shifts every index: must not look like the rack was replaced
+ops = sync(lambda s: s.tracks[0].insert_device('EQ Eight', 0))
+assert [o['op'] for o in ops] == ['dev+'] and ops[0]['t'] == 't0', ops
+# 4. remove a pad
+sync(lambda s: s.tracks[0].devices[1].delete_chain(0))
+# 5. a knob deep inside a rack, and a rack chain's volume, reach the other side
+a_rack = A.song().tracks[0].devices[1]
+a_rack.chains[0].devices[1].parameters[1].value = 0.7
+a_rack.chains[0].mixer_device.volume.value = 0.3
+key, ckey = 't0.d1.c0.d1.p1', 't0.d1.c0.vol'
+B._apply({'set': {key: A._reg[key][0](), ckey: A._reg[ckey][0]()}})
+b_rack = B.song().tracks[0].devices[1]
+assert b_rack.chains[0].devices[1].parameters[1].value == 0.7 and b_rack.chains[0].mixer_device.volume.value == 0.3
+# 6. a new track that arrives with an instrument rack already on it
+sync(lambda s: (s.create_midi_track(2), s.tracks[2].insert_device('Instrument Rack', 0),
+                s.tracks[2].devices[0].insert_chain(0), s.tracks[2].devices[0].chains[0].insert_device('Operator', 0)))
+print(song_shape(B.song()))
+print('ok')

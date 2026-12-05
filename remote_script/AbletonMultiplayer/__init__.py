@@ -11,7 +11,7 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 3  # app tells the user to restart Ableton when this doesn't match
+VERSION = 4  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 
@@ -26,6 +26,40 @@ def ptr(o):
 
 def is_plugin(d):
     return 'Plugin' in d.class_name
+
+
+def dev_kind(d):
+    return 'plugin' if is_plugin(d) else ('m4l' if d.class_name.startswith('Mx') else 'native')
+
+
+def has_chains(d):
+    return getattr(d, 'can_have_chains', False)
+
+
+def all_devices(holder):
+    """Every device on a track or chain, including inside racks."""
+    for d in holder.devices:
+        yield d
+        if has_chains(d):
+            for ch in d.chains:
+                for sub in all_devices(ch):
+                    yield sub
+
+
+def caps():
+    """Which structure edits this Live version lets a script do (reported to the app for debugging)."""
+    out = {}
+    for cls, names in (('Track.Track', ('insert_device', 'delete_device')),
+                       ('Chain.Chain', ('insert_device', 'delete_device')),
+                       ('RackDevice.RackDevice', ('insert_chain', 'delete_chain')),
+                       ('Song.Song', ('move_device',)),
+                       ('SimplerDevice.SimplerDevice', ('replace_sample',)),
+                       ('DrumChain.DrumChain', ('in_note',))):
+        mod, name = cls.split('.')
+        c = getattr(getattr(Live, mod, None), name, None)
+        for n in names:
+            out['%s.%s' % (name, n)] = bool(c is not None and hasattr(c, n))
+    return out
 
 
 def note_list(clip):
@@ -110,16 +144,50 @@ class Multiplayer(ControlSurface):
         self._param(k + '.pan', mx.panning, where)
         for i, snd in enumerate(mx.sends):
             self._param('%s.s%d' % (k, i), snd, where)
-        self._listen(t, 'devices')
-        for di, d in enumerate(t.devices):
-            dwhere = (lambda d=d: '%s › %s' % (where(), d.name))
-            for pi, p in enumerate(d.parameters):
-                self._param('%s.d%d.p%d' % (k, di, pi), p, dwhere)
+        self._devices(k, t, where)
         if k[0] != 't' or t.is_foldable:  # group, return and main tracks hold no clips
             return
         for ci, slot in enumerate(t.clip_slots):
             self._slot('%s.c%d' % (k, ci), slot, t, ci)
         self._arrangement(k + '.arr', t)
+
+    def _devices(self, k, holder, where):
+        """Devices of a track or rack chain as k.d{i}; inside racks k.d{i}.c{j}.d{i}... all the way down."""
+        self._listen(holder, 'devices')
+        for di, d in enumerate(holder.devices):
+            dk = '%s.d%d' % (k, di)
+            dwhere = (lambda d=d: '%s › %s' % (where(), d.name))
+            for pi, p in enumerate(d.parameters):  # rack macros are parameters too
+                self._param('%s.p%d' % (dk, pi), p, dwhere)
+            if d.class_name == 'OriginalSimpler':
+                self._simpler(dk + '.smp', d, dwhere)
+            if has_chains(d):
+                self._listen(d, 'chains')
+                for ci, ch in enumerate(d.chains):
+                    ck = '%s.c%d' % (dk, ci)
+                    cwhere = (lambda ch=ch, dwhere=dwhere: '%s › %s' % (dwhere(), ch.name))
+                    for attr in ('mute', 'solo', 'name'):
+                        self._prop('%s.%s' % (ck, attr), ch, attr, cwhere, attr.title())
+                    mx = ch.mixer_device
+                    self._param(ck + '.vol', mx.volume, cwhere)
+                    self._param(ck + '.pan', mx.panning, cwhere)
+                    for si, snd in enumerate(getattr(mx, 'sends', [])):
+                        self._param('%s.s%d' % (ck, si), snd, cwhere)
+                    self._devices(ck, ch, cwhere)
+
+    def _simpler(self, key, d, where):
+        def get():
+            return d.sample.file_path if d.sample else None
+
+        def put(v):
+            if v and get() != v:
+                d.replace_sample(v)
+        self._reg[key] = (get, put, lambda: '%s › Sample: %s' % (
+            where(), (get() or 'none').replace('\\', '/').split('/')[-1]))
+        try:
+            self._listen(d, 'sample', key)
+        except Exception:
+            pass
 
     def _slot(self, key, slot, t, ci):
         def get():
@@ -185,6 +253,48 @@ class Multiplayer(ControlSurface):
             if c.is_midi_clip:
                 self._listen(c, 'notes', key)
 
+    def _structure(self, k, holder, out, objs):
+        """Snapshot: Live object -> (key, 'dev'|'chain', [child Live objects])."""
+        out[ptr(holder)] = (k, 'dev', [ptr(d) for d in holder.devices])
+        objs[ptr(holder)] = holder
+        for di, d in enumerate(holder.devices):
+            if has_chains(d):
+                dk = '%s.d%d' % (k, di)
+                out[ptr(d)] = (dk, 'chain', [ptr(c) for c in d.chains])
+                objs[ptr(d)] = d
+                for ci, ch in enumerate(d.chains):
+                    self._structure('%s.c%d' % (dk, ci), ch, out, objs)
+
+    def _dev_ops(self, k, i, d, track):
+        """Ops that rebuild device d (and, for racks, all its chains and devices) at k, index i."""
+        kind = dev_kind(d)
+        ops = [{'op': 'dev+', 't': k, 'i': i, 'kind': kind, 'plugin': kind == 'plugin', 'track': track,
+                'name': d.class_display_name if kind == 'native' else d.name}]
+        if has_chains(d):
+            for ci, ch in enumerate(d.chains):
+                ops += self._chain_ops('%s.d%d' % (k, i), ci, ch)
+        return ops
+
+    def _chain_ops(self, dk, i, ch):
+        ops = [{'op': 'chain+', 't': dk, 'i': i, 'note': getattr(ch, 'in_note', None)}]
+        for j, sub in enumerate(ch.devices):
+            ops += self._dev_ops('%s.c%d' % (dk, i), j, sub, '')
+        return ops
+
+    def _track_name(self, k):
+        try:
+            return self._trk(k.split('.')[0]).name
+        except Exception:
+            return ''
+
+    def _obj(self, key):
+        """'t1' -> track, 't1.d0' -> its first device, 't1.d0.c2' -> that rack's third chain, and so on."""
+        parts = key.split('.')
+        obj = self._trk(parts[0])
+        for part in parts[1:]:
+            obj = (obj.devices if part[0] == 'd' else obj.chains)[int(part[1:])]
+        return obj
+
     def _trk(self, k):
         s = self.song()
         if k == 'm':
@@ -230,30 +340,39 @@ class Multiplayer(ControlSurface):
                 self.log_message('AbletonMultiplayer: skipping parts of %s: %r' % (k, e))
 
         new_t = [ptr(t) for t in tracks]
-        new_d = dict((ptr(t), [ptr(d) for d in t.devices]) for t in all_t)
+        new_d, objs = {}, {}
+        for k, t in zip(keys, all_t):
+            self._structure(k, t, new_d, objs)
         ops, fresh = [], []
         if self._snap and push:
             old_t, old_d = self._snap
-            if old_t != new_t:
-                gone = [i for i, p in enumerate(old_t) if p not in new_t]
-                ops += [{'op': 'track-', 'i': i} for i in reversed(gone)]
-                ops += [{'op': 'track+', 'i': i, 'midi': tracks[i].has_midi_input}
-                        for i, p in enumerate(new_t) if p not in old_t]
-            for k, t in zip(keys, all_t):
-                od, nd = old_d.get(ptr(t), []), new_d[ptr(t)]
-                if od == nd:
-                    continue
-                ops += [{'op': 'dev-', 't': k, 'i': i} for i in reversed(range(len(od))) if od[i] not in nd]
-                for i, p in enumerate(nd):
-                    if p not in od:
-                        d = t.devices[i]
-                        ops.append({'op': 'dev+', 't': k, 'i': i, 'plugin': is_plugin(d),
-                                    'name': d.name if is_plugin(d) else d.class_display_name,
-                                    'track': t.name})
-                        fresh.append('%s.d%d.' % (k, i))
-            if len(ops) > 8:  # ponytail: a whole new set got loaded, not an edit; don't nuke the friend's set
-                self.log_message('AbletonMultiplayer: big structure jump, not syncing it')
-                ops, fresh = [], []
+            if old_t and not set(old_t) & set(new_t):  # a whole new set got loaded, not an edit
+                self.log_message('AbletonMultiplayer: new set loaded, not syncing its structure')
+            else:
+                if old_t != new_t:
+                    gone = [i for i, p in enumerate(old_t) if p not in new_t]
+                    ops += [{'op': 'track-', 'i': i} for i in reversed(gone)]
+                    for i, p in enumerate(new_t):
+                        if p not in old_t:  # new track, and whatever it came with (dragged-in instrument...)
+                            ops.append({'op': 'track+', 'i': i, 'midi': tracks[i].has_midi_input})
+                            for j, d in enumerate(tracks[i].devices):
+                                ops += self._dev_ops('t%d' % i, j, d, tracks[i].name)
+                            fresh.append('t%d.' % i)
+                for cp, (k, kind, kids) in new_d.items():
+                    if cp not in old_d or old_d[cp][2] == kids:
+                        continue  # brand-new containers ride along with their parent's ops
+                    holder, okids = objs[cp], old_d[cp][2]
+                    ops += [{'op': 'dev-' if kind == 'dev' else 'chain-', 't': k, 'i': i}
+                            for i in reversed(range(len(okids))) if okids[i] not in kids]
+                    for i, p in enumerate(kids):
+                        if p in okids:
+                            continue
+                        if kind == 'dev':
+                            ops += self._dev_ops(k, i, holder.devices[i], self._track_name(k))
+                            fresh.append('%s.d%d.' % (k, i))
+                        else:
+                            ops += self._chain_ops(k, i, holder.chains[i])
+                            fresh.append('%s.c%d.' % (k, i))
         if not self._snap or self._snap[0] != new_t:
             self._known = {}  # track indexes shifted, old keys mean nothing now
         self._snap = (new_t, new_d)
@@ -291,19 +410,40 @@ class Multiplayer(ControlSurface):
         except Exception as e:
             self.log_message('AbletonMultiplayer plugin scan failed: %r' % e)
 
-    def _load_plugin(self, t, name, i):
-        it = self._plugin_items().get(name)
+    def _device_items(self):
+        """Max for Live and native devices by name (top of each browser category, not every preset)."""
+        if getattr(self, '_devs', None) is None:
+            self._devs = {}
+            b = Live.Application.get_application().browser
+            stack = [(it, 0) for root in (b.max_for_live, b.audio_effects, b.instruments, b.midi_effects)
+                     for it in root.children]
+            while stack:
+                it, depth = stack.pop()
+                if it.is_loadable:
+                    self._devs.setdefault(it.name.rsplit('.amxd', 1)[0], it)
+                if it.is_folder and depth < 2:
+                    stack.extend((c, depth + 1) for c in it.children)
+        return self._devs
+
+    def _load_device(self, holder, name, i, kind):
+        it = (self._plugin_items() if kind == 'plugin' else self._device_items()).get(name)
         if it is None:
-            raise Exception('plugin %s is not installed here' % name)
+            raise Exception('%s is not installed here' % name)
+        track = holder
+        while not isinstance(track, Live.Track.Track):
+            track = track.canonical_parent
         s = self.song()
         prev = s.view.selected_track
-        before = [ptr(d) for d in t.devices]
-        s.view.selected_track = t
+        before = set(ptr(d) for d in all_devices(track))
+        s.view.selected_track = track
         Live.Application.get_application().browser.load_item(it)
         s.view.selected_track = prev
-        new = [d for d in t.devices if ptr(d) not in before]
-        if new and list(t.devices).index(new[0]) != i:
-            s.move_device(new[0], t, i)
+        new = [d for d in all_devices(track) if ptr(d) not in before]
+        if not new:
+            raise Exception('Live did not load %s' % name)
+        here = [ptr(d) for d in holder.devices]
+        if ptr(new[0]) not in here or here.index(ptr(new[0])) != i:
+            s.move_device(new[0], holder, i)  # loads land on the track; put it in the right rack chain/slot
 
     # ---------- applying the friend's changes ----------
     def _op(self, op):
@@ -314,13 +454,24 @@ class Multiplayer(ControlSurface):
         elif kind == 'track-':
             s.delete_track(op['i'])
         elif kind == 'dev+':
-            t = self._trk(op['t'])
-            if op.get('plugin'):
-                self._load_plugin(t, op['name'], op['i'])
-            else:
-                t.insert_device(op['name'], op['i'])  # native Live devices
+            holder = self._obj(op['t'])
+            dk = op.get('kind') or ('plugin' if op.get('plugin') else 'native')
+            if dk == 'native':
+                try:
+                    holder.insert_device(op['name'], op['i'])
+                    return
+                except Exception:
+                    pass  # older Live or a chain that can't: fall back to the browser
+            self._load_device(holder, op['name'], op['i'], dk)
         elif kind == 'dev-':
-            self._trk(op['t']).delete_device(op['i'])
+            self._obj(op['t']).delete_device(op['i'])
+        elif kind == 'chain+':
+            rack = self._obj(op['t'])
+            rack.insert_chain(op['i'])
+            if op.get('note') is not None:
+                rack.chains[op['i']].in_note = op['note']  # drum pad
+        elif kind == 'chain-':
+            self._obj(op['t']).delete_chain(op['i'])
 
     def _apply(self, msg):
         if msg.get('full'):
@@ -377,7 +528,7 @@ class Multiplayer(ControlSurface):
                 s.setblocking(False)
                 self._sock = s
                 self.log_message('AbletonMultiplayer: connected to helper app')
-                self._send({'hello': VERSION})
+                self._send({'hello': VERSION, 'caps': caps()})
                 self._report_missing()
             except Exception:
                 return []
