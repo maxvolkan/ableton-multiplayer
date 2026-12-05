@@ -1,0 +1,34 @@
+# Every push to main: run the self-check, build the Windows .exe and the Mac app, publish them on the "latest" release.
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pyinstaller
+      - if: runner.os == 'Windows'
+        run: python test_sync.py
+      - name: build
+        shell: bash
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name "Ableton Multiplayer" --icon ${{ runner.os == 'Windows' && 'icon.ico' || 'icon.icns' }} --add-data "remote_script${{ runner.os == 'Windows' && ';' || ':' }}remote_script" --add-data "icon.png${{ runner.os == 'Windows' && ';' || ':' }}." app.py
+      - if: runner.os == 'macOS'
+        run: cd dist && ditto -c -k --keepParent "Ableton Multiplayer.app" Ableton-Multiplayer-mac.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          files: |
+            dist/Ableton Multiplayer.exe
+            dist/Ableton-Multiplayer-mac.zip
