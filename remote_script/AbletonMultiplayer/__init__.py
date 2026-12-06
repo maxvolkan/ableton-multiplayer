@@ -191,6 +191,7 @@ class Multiplayer(ControlSurface):
         self._dirty = True
         self._started = False
         self._plugins = None  # name -> browser item, filled on first use
+        self._mapped, self._automated = set(), set()  # knob keys known to be mapped / automated (announced once)
         self._psig = {}       # device -> its knob names, to notice when the knob list changes
         self._bounce = None   # a bounce in progress
         self._bounce_srcs = set()
@@ -240,14 +241,34 @@ class Multiplayer(ControlSurface):
                 q.value = max(q.min, min(q.max, v[1]))
 
         def changed():
-            if not driven(p):  # automation playing or a macro/LFO moving it: not a person's edit
+            if driven(p):  # automation playing or a macro/LFO moving it: not a person's edit
+                self._newly_driven(key, p, where)
+            else:
+                if key in self._mapped:
+                    self._mapped.discard(key)
+                    self._send({'mapped': '%s › %s: unmapped' % (where(), p.name)})
                 self._out.add(key)
+        if driven(p):  # mapped/automated before we looked: nothing to announce
+            (self._automated if p.is_enabled else self._mapped).add(key)
         self._params[key] = p
         self._reg[key] = (lambda: [p.name, p.value], put,
                           lambda: '%s › %s: %s' % (where(), p.name, p.str_for_value(p.value)))
         self._ranges[key] = [p.min, p.max]
         p.add_value_listener(changed)
         self._listeners.append((p.remove_value_listener, changed))
+
+    def _newly_driven(self, key, p, where):
+        """Mappings and automation can't sync live (they arrive with a save): say when one is made."""
+        try:
+            mapped = not p.is_enabled
+        except Exception:
+            return
+        if mapped and key not in self._mapped:
+            self._mapped.add(key)
+            self._send({'mapped': '%s › %s: mapped to a macro or LFO' % (where(), p.name)})
+        elif not mapped and key not in self._automated:
+            self._automated.add(key)
+            self._send({'mapped': '%s › %s: automated' % (where(), p.name)})
 
     def _track(self, k, t):
         where = (lambda: 'Main') if k == 'm' else (lambda: t.name)
@@ -477,6 +498,7 @@ class Multiplayer(ControlSurface):
         def put(v):
             self._pos_last = (v, time.time())  # so our own listener doesn't take this as a click and echo it
             self._pos_quiet = time.time() + 1.0  # and doesn't answer with its own position right after
+            v = max(0.0, min(v, s.song_length))  # their arrangement can be longer than mine: Live refuses past my end
             if abs(s.current_song_time - v) > 0.05:
                 s.current_song_time = v
 
@@ -887,6 +909,31 @@ class Multiplayer(ControlSurface):
             self._send({'tag': msg['full'], 'ops': [], 'set': vals, 'info': info,
                         'ranges': self._ranges if push else {}})
             return
+        here = self._where()  # applying their edits must never move me: plugin loads select tracks, new tracks
+        try:                  # and clips select themselves, and a track switch hides my open plugin window
+            self._apply_edits(msg)
+        finally:
+            self._back_to(here)
+
+    def _where(self):
+        v = self.song().view
+        t = v.selected_track
+        return t, getattr(getattr(t, 'view', None), 'selected_device', None), getattr(v, 'detail_clip', None)
+
+    def _back_to(self, here):
+        v = self.song().view
+        t, dev, clip = here
+        for what, now, put in (
+                ('track', lambda: v.selected_track, lambda: setattr(v, 'selected_track', t)),
+                ('device', lambda: t.view.selected_device, lambda: v.select_device(dev)),
+                ('clip', lambda: v.detail_clip, lambda: setattr(v, 'detail_clip', clip))):
+            try:
+                if now() != (t if what == 'track' else dev if what == 'device' else clip):
+                    put()
+            except Exception:
+                pass  # it was deleted meanwhile (by the friend): nothing to go back to
+
+    def _apply_edits(self, msg):
         for op in msg.get('ops', []):
             try:
                 self._op(op)

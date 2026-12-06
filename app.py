@@ -41,8 +41,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 14  # must match VERSION in the Remote Script
-APP_VERSION = 26    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 15  # must match VERSION in the Remote Script
+APP_VERSION = 27    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -298,6 +298,12 @@ class App:
         self.pending_proj = None         # joiner: 'open the project' message, waiting for the last file
         self.peer_files = set()          # host: files the friend already has (they tell us)
         self.have_evt = threading.Event()  # host: friend answered which offered files they already have
+        self.vals = {}                   # key -> last value either of us set (wire form), for undo
+        self.key_t = {}                  # key -> when the friend last changed it
+        self.last_author = None          # 'me' / 'friend': whose edit is on top of Ableton's (shared) undo list
+        self.my_undo = []                # my edits, oldest first: {'t', 'old': {key: value}, 'what': [..], 'ops': bool}
+        self.undo_quiet = 0              # until then, changes are Ableton undoing mine: not new edits
+        self.live_pid = None             # Ableton's process, for the undo shortcut
         self.dirty_mt = None             # .als modified time when the set was first edited after its last save
         self.alias = {}                  # joiner: rel -> other local name, when Ableton holds the real one open
         self.again = False               # host: friend reconnected mid-transfer, do another pass for the gaps
@@ -340,9 +346,148 @@ class App:
         self._bg(self.local_server)
         if getattr(sys, 'frozen', False) and not os.environ.get('AMP_LOCAL'):
             self._bg(self.self_update)
+        if not os.environ.get('AMP_LOCAL'):
+            self._bg(self.undo_keys)
         self.root.protocol('WM_DELETE_WINDOW', self.quit)
         root.after(16, self.tick)
         root.after(4000, self.check_sync)
+
+    # ---------- undo: Ctrl/Cmd+Z only ever undoes my own edits ----------
+    @staticmethod
+    def edits(st):
+        return [k for k in st if k not in TRANSPORT and not k.startswith('v.')]
+
+    def record_mine(self, m, wire):
+        keys = self.edits(wire)
+        now = time.time()
+        if not (keys or m.get('ops')):
+            return
+        if now < self.undo_quiet:  # Ableton undoing my last edit: the values change, but it's not a new edit
+            self.vals.update({k: wire[k] for k in keys})
+            self.last_author = 'me'
+            return
+        last = self.my_undo[-1] if self.my_undo else None
+        if not (last and self.last_author == 'me' and now - last['t'] < 1.5):  # a knob drag is one edit
+            last = {'t': now, 'old': {}, 'what': [], 'ops': False}
+            self.my_undo = self.my_undo[-199:] + [last]
+        last['t'] = now
+        last['ops'] = last['ops'] or bool(m.get('ops'))
+        for k in keys:
+            if k not in last['old'] and k in self.vals:
+                last['old'][k] = self.vals[k]
+            self.vals[k] = wire[k]
+        last['what'] = (last['what'] + [v for k, v in m.get('info', {}).items() if k in keys])[-3:]
+        self.last_author = 'me'
+
+    def record_theirs(self, m):
+        keys = self.edits(m['set'])
+        self.vals.update({k: m['set'][k] for k in keys})
+        if not m.get('full') and (keys or m.get('ops')):
+            now = time.time()
+            self.key_t.update({k: now for k in keys})
+            self.last_author = 'friend'
+
+    def on_undo_key(self):
+        """Called by the keyboard hook for Ctrl/Cmd+Z in Ableton. True = we handle it (Ableton never sees it)."""
+        if not (self.ws and self.ready and self.peer and time.time() - self.peer_t < 30):
+            return False  # alone: Ableton's own undo is right
+        if self.last_author == 'friend':
+            self.ui(self.undo_mine)
+            return True
+        # my edit is on top of Ableton's list: let Ableton undo it (it knows how to undo everything)
+        if self.my_undo:
+            self.my_undo.pop()
+        self.undo_quiet = time.time() + 1.5
+        return False
+
+    def undo_mine(self):
+        if not self.my_undo:
+            return self.say("Nothing of yours to undo. (Ctrl+Z never undoes your friend's edits.)")
+        e = self.my_undo.pop()
+        back = {k: v for k, v in e['old'].items() if self.key_t.get(k, 0) <= e['t']}
+        kept = len(e['old']) - len(back)
+        if back:
+            self.to_local({'ops': [], 'set': walk(back, self.path_in)})
+            self.send({'t': 'live', 'name': self.me, 'ops': [], 'set': back,
+                       'info': {k: 'Undo' for k in back}})
+            self.vals.update(back)
+            self.mark_dirty()
+        what = '; '.join(e['what']) or '%d setting(s)' % len(back)
+        note = 'Undid: ' + what
+        if kept:
+            note += '. (%d setting(s) your friend changed since were left alone.)' % kept
+        if e['ops']:
+            note += " Added/removed tracks or devices can't be undone after your friend edited: do that by hand."
+        self.say(note)
+
+    def undo_keys(self):
+        """Catch Ctrl+Z (Windows) / Cmd+Z (Mac) on its way to Ableton."""
+        try:
+            (self._undo_hook_win if WIN else self._undo_tap_mac)()
+        except Exception as e:
+            self.log('Own-undo shortcut unavailable (%s). Ctrl/Cmd+Z works as usual.' % e)
+
+    def _undo_hook_win(self):
+        WM_KEYDOWN, WM_SYSKEYDOWN, VK_Z, VK_CONTROL, VK_SHIFT, VK_MENU = 0x100, 0x104, 0x5A, 0x11, 0x10, 0x12
+
+        class KB(ctypes.Structure):
+            _fields_ = [('vk', wintypes.DWORD), ('scan', wintypes.DWORD), ('flags', wintypes.DWORD),
+                        ('time', wintypes.DWORD), ('extra', ctypes.c_size_t)]
+        LRESULT = ctypes.c_ssize_t
+        PROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        user32.CallNextHookEx.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        user32.CallNextHookEx.restype = LRESULT
+        user32.SetWindowsHookExW.argtypes = (ctypes.c_int, PROC, wintypes.HINSTANCE, wintypes.DWORD)
+        user32.SetWindowsHookExW.restype = wintypes.HHOOK
+        down = lambda vk: user32.GetAsyncKeyState(vk) & 0x8000
+
+        def proc(n, w, l):
+            try:
+                if n == 0 and w in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    k = ctypes.cast(l, ctypes.POINTER(KB)).contents
+                    if (k.vk == VK_Z and down(VK_CONTROL) and not down(VK_SHIFT) and not down(VK_MENU)
+                            and self.ab_cache[2] and window_pid(user32.GetForegroundWindow()) == self.ab_cache[2]
+                            and self.on_undo_key()):
+                        return 1  # swallowed: Ableton doesn't undo the friend's edit
+            except Exception:
+                pass
+            return user32.CallNextHookEx(None, n, w, l)
+        self._hook_proc = PROC(proc)  # keep a reference, or Windows calls freed memory
+        if not user32.SetWindowsHookExW(13, self._hook_proc, None, 0):  # WH_KEYBOARD_LL
+            raise OSError('no keyboard hook')
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            pass
+
+    def _undo_tap_mac(self):
+        Q = Quartz
+
+        def cb(proxy, kind, event, refcon):
+            if kind in (Q.kCGEventTapDisabledByTimeout, Q.kCGEventTapDisabledByUserInput):
+                Q.CGEventTapEnable(self._tap, True)
+                return event
+            try:
+                flags = Q.CGEventGetFlags(event)
+                code = Q.CGEventGetIntegerValueField(event, Q.kCGKeyboardEventKeycode)
+                n, ch = Q.CGEventKeyboardGetUnicodeString(event, 4, None, None)
+                is_z = (ch or '').lower() == 'z' if n else code == 6
+                pid = Q.CGEventGetIntegerValueField(event, Q.kCGEventTargetUnixProcessID)
+                if (is_z and flags & Q.kCGEventFlagMaskCommand and not flags & Q.kCGEventFlagMaskShift
+                        and not flags & Q.kCGEventFlagMaskAlternate and pid and pid == self.live_pid
+                        and self.on_undo_key()):
+                    return None  # swallowed
+            except Exception:
+                pass
+            return event
+        self._tap_cb = cb
+        self._tap = Q.CGEventTapCreate(Q.kCGSessionEventTap, Q.kCGHeadInsertEventTap, Q.kCGEventTapOptionDefault,
+                                       1 << Q.kCGEventKeyDown, cb, None)
+        if not self._tap:
+            raise OSError('allow Ableton Multiplayer under Privacy & Security > Accessibility')
+        src = Q.CFMachPortCreateRunLoopSource(None, self._tap, 0)
+        Q.CFRunLoopAddSource(Q.CFRunLoopGetCurrent(), src, Q.kCFRunLoopCommonModes)
+        Q.CGEventTapEnable(self._tap, True)
+        Q.CFRunLoopRun()
 
     # ---------- updates: the built app replaces itself with the newest GitHub build at startup ----------
     def self_update(self):
@@ -817,6 +962,7 @@ class App:
             sel = m['set'].pop('v.sel', None)
             if sel:
                 c['sel'] = sel
+            self.record_theirs(m)
             if m.get('full'):
                 self.ui(self.add_feed, m['name'], None, 'Sent their whole set state (%d settings)' % len(m['set']))
             else:
@@ -833,6 +979,8 @@ class App:
             with open(os.path.join(APPDIR, 'friend_errors.log'), 'a', encoding='utf-8') as fh:
                 fh.write('%s from %s (v%s, %s)\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), m['name'],
                                                          m.get('v'), m.get('os'), m['tb']))
+        elif t == 'mapped':
+            self.ui(self.add_feed, m['name'], None, '%s. You get it when they save.' % m['text'])
         elif t == 'saved':
             self.ui(self.show_save, m)
         elif t == 'note':
@@ -961,6 +1109,13 @@ class App:
             if p and os.path.isfile(p):
                 files[os.path.normpath(p)] = remap[raw] = self.rel_for(p)
         files[self.als] = os.path.basename(self.als)
+        if os.path.isdir(os.path.join(self.projdir, 'Ableton Project Info')):  # a real Live project folder:
+            for d, dirs, names in os.walk(self.projdir):  # all of it, so the friend has the same project
+                dirs[:] = [x for x in dirs if x not in ('Backup', '_saves') and not x.startswith('.')]
+                for n in names:
+                    p = os.path.normpath(os.path.join(d, n))
+                    if not n.startswith('.') and p not in files:
+                        files[p] = self.rel_for(p)
         self.have_evt.clear()  # ask what they already have from an earlier session, so only what's new is sent
         self.send({'t': 'offer', 'name': os.path.basename(self.projdir),
                    'files': {r: file_hash(p) for p, r in files.items() if p != self.als}})
@@ -1135,6 +1290,7 @@ class App:
             conn, _ = srv.accept()
             self.conns.append(conn)
             self.local, self.local_t, self.script_ver = conn, time.time(), None
+            self.my_undo, self.last_author = [], None  # a (re)loaded set starts with an empty undo list in Ableton
             if self.wait_reload:
                 self.ready, self.wait_reload = True, None
                 self.say("You're in! Everything you both change now syncs.")
@@ -1170,6 +1326,10 @@ class App:
             return self.ui(self.show_warn)
         if 'candidates' in m:
             return self.ui(self.show_bounce, m['candidates'])
+        if 'mapped' in m:  # mappings/automation travel with a save, so say so on both sides
+            self.mark_dirty()
+            self.ui(self.add_feed, 'You', None, '%s. Save (%s) to send it.' % (m['mapped'], 'Ctrl+S' if WIN else 'Cmd+S'))
+            return self.send({'t': 'mapped', 'name': self.me, 'text': m['mapped']})
         if 'bounce' in m:
             return self.ui(self.bounce_state, m)
         if 'failed' in m:
@@ -1193,6 +1353,7 @@ class App:
         if not (self.ws and self.ready and self.projdir):
             return
         if m.get('tag') == 'push':
+            self.vals.update(walk(m['set'], self.path_key))
             self.send({'t': 'live', 'name': self.me, 'full': True, 'ops': [], 'set': walk(m['set'], self.path_out),
                        'info': m.get('info', {}), 'ranges': m.get('ranges', {})})
             return self.log('Sent your whole set state to everyone.')
@@ -1202,8 +1363,9 @@ class App:
         if m.get('ops') or any(k not in TRANSPORT and not k.startswith('v.') for k in m['set']):
             self.mark_dirty()
         self.show_changes('You', m)
-        self.send({'t': 'live', 'name': self.me, 'ops': m.get('ops', []), 'set': walk(m['set'], self.path_out),
-                   'info': m.get('info', {})})
+        wire = walk(m['set'], self.path_out)
+        self.record_mine(m, wire)
+        self.send({'t': 'live', 'name': self.me, 'ops': m.get('ops', []), 'set': wire, 'info': m.get('info', {})})
 
     def to_local(self, msg):
         with self.llock:
@@ -1244,6 +1406,9 @@ class App:
         return r(v)
 
     def make_digest(self, vals):
+        for k, v in vals.items():  # so undo knows what each setting was before my next edit
+            if k not in self.vals:
+                self.vals[k] = walk(v, self.path_key)
         groups = {}
         for k, v in vals.items():
             if not k.startswith('v.') and k not in TRANSPORT and not k.endswith('.solo'):
@@ -1358,6 +1523,8 @@ class App:
                     key=lambda b: b['Width'] * b['Height'])  # its main window, not a plugin window
             rect = (b['X'], b['Y'], b['X'] + b['Width'], b['Y'] + b['Height'])
         self.ab_cache = (time.time(), rect, pid)
+        if pid:
+            self.live_pid = pid
         return rect
 
     def layout_loop(self):

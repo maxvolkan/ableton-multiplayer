@@ -4,9 +4,10 @@ Two people in one Ableton set over the internet. You see each other's cursors, a
 
 ## Using it
 
-- **Windows:** download `Ableton Multiplayer.exe` from the repo's Releases page ("Latest build").
-- **Mac:** install Python from python.org, then in Terminal: `git clone https://github.com/maxvolkan/ableton-multiplayer`.
-  Double-click `run_mac.command` in that folder. It updates itself every time you open it.
+- Download from https://github.com/maxvolkan/ableton-multiplayer/releases/latest:
+  **Windows** `Ableton.Multiplayer.exe`; **Mac** `Ableton-Multiplayer-mac.zip`. On the Mac, unzip, drag the app into Applications, then right-click > Open the first time.
+- The app updates itself when you open it. Keep a single copy (on the Mac, in Applications).
+- Mac with Python instead: `git clone` this repo and double-click `run_mac.command` (it pulls updates every time).
 - One-time step in Ableton: Settings > Link, Tempo & MIDI > Control Surface > **AbletonMultiplayer** (restart Ableton first).
 - **Host:** open your set, press **Share my open set**, and send the code. **Friend:** paste the code and press **Join**.
 
@@ -25,7 +26,11 @@ A fake cursor glides around Ableton, clicks, and drags real knobs. Everything yo
 
 ## What syncs
 
-- Live: knobs (also inside racks), devices and rack chains, notes, clips, samples, Simpler settings, track mute/volume/pan/sends, tempo.
+- Live: knobs (also inside racks), devices and rack chains, notes, clips, samples, Simpler settings, audio clip warp mode / gain / pitch, track mute/volume/pan/sends, tempo, time signature.
+- Joining: the friend gets the whole project folder (not Backup). Rejoining only downloads what changed. If the host has unsaved edits, the host's app asks them to save first.
+- Undo: Ctrl+Z (Cmd+Z) only undoes your own edits. If your friend edited after you, the app undoes your last edit itself; it can't undo added or removed tracks and devices once your friend has edited since.
+- Mapping a knob to a macro or LFO, or automating it, shows up in both feeds. It reaches the friend when you save.
+- Changes from your friend never move your selected track, device or clip.
 - Private to each computer: solo, record arm, monitoring, view. Play / stop / playhead only when the checkbox is on.
 - On save: when one of you saves, the other gets **LOAD THEIR SAVE**. That brings arrangement automation, LFO and macro mappings, warp markers and everything else Live can't sync live. Your previous version goes to the project's Backup folder.
 - Plugins only one of you has: the app offers **BOUNCE**. It records those tracks to audio in one real-time pass. The friend hears the audio; you keep the plugin.

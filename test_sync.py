@@ -37,6 +37,11 @@ xml_kick = kick.replace('\\', '/').replace('&', '&amp;')
 with gzip.open(os.path.join(proj, 'Song.als'), 'wb') as fh:
     fh.write(('<Ableton><FileRef><Path Value="%s" /></FileRef></Ableton>' % xml_kick).encode())
 
+# A real Live project folder: the whole folder goes over (not Backup), not just the files the set uses.
+for rel, data in (('Ableton Project Info/Project8_1.cfg', b'cfg'), ('Samples/Processed/Freeze/f.wav', b'frz'),
+                  ('Backup/old.als', b'old'), ('.DS_Store', b'x')):
+    os.makedirs(os.path.dirname(os.path.join(proj, rel)), exist_ok=True)
+    open(os.path.join(proj, rel), 'wb').write(data)
 opened = []
 app.open_file = opened.append
 root = tk.Tk()
@@ -85,6 +90,10 @@ got_kick = os.path.join(joiner.projdir, 'Samples', 'Imported', 'kick.wav')
 assert open(got_kick, 'rb').read() == open(kick, 'rb').read()
 als_text = gzip.open(opened[0]).read().decode()
 assert got_kick.replace('\\', '/').replace('&', '&amp;') in als_text, als_text
+assert open(os.path.join(joiner.projdir, 'Samples', 'Processed', 'Freeze', 'f.wav'), 'rb').read() == b'frz'
+assert os.path.isfile(os.path.join(joiner.projdir, 'Ableton Project Info', 'Project8_1.cfg'))
+assert not os.path.exists(os.path.join(joiner.projdir, 'Backup')), os.listdir(joiner.projdir)
+assert not os.path.exists(os.path.join(joiner.projdir, '.DS_Store'))
 
 # Joiner's Ableton "reloads" (we fake it with a socket pair); host's Ableton sends a clip using an outside sample.
 a, b = socket.socketpair()
@@ -248,4 +257,25 @@ assert 'Samples/x.wav' in j2.done_files and open(j2.alias['Samples/x.wav'], 'rb'
 # A sample that arrives before we know the project folder is dropped (the project download brings it), not a crash.
 j2.projdir = None
 j2.receive_chunk({'rel': 'Samples/y.wav', 'i': 0, 'n': 1, 'data': b'abc'}, time.time())
+# Own undo: Ctrl+Z only ever undoes MY edits. Friend's edit on top -> we undo mine ourselves (and Ableton never sees
+# the key); my edit on top -> Ableton's own undo runs (it can undo anything), and isn't recorded as a new edit.
+out, local = [], []
+host.send, host.to_local = (lambda m, **kw: out.append(m)), local.append
+host.peer, host.peer_t, host.my_undo, host.last_author = 'Pal', time.time(), [], None
+host.vals.update({'t0.vol': ['Volume', 0.5], 't2.vol': ['Volume', 0.5]})
+host.from_ableton({'ops': [], 'set': {'t0.vol': ['Volume', 0.6]}, 'info': {'t0.vol': 'Drums › Volume: -3 dB'}})
+host.from_ableton({'ops': [], 'set': {'t0.vol': ['Volume', 0.7], 't2.vol': ['Volume', 0.9]}, 'info': {}})  # same drag
+host.on_remote({'t': 'live', 'name': 'Pal', 'ops': [], 'set': {'t2.vol': ['Volume', 0.1]}, 'info': {}})
+assert host.last_author == 'friend' and len(host.my_undo) == 1, host.my_undo
+assert host.on_undo_key() is True
+wait(lambda: 'Undid' in host.say_lbl.cget('text'), 'own undo')
+assert local[-1]['set'] == {'t0.vol': ['Volume', 0.5]}, local[-1]  # mine back; t2 (friend changed it since) left alone
+assert out[-1]['t'] == 'live' and out[-1]['set'] == {'t0.vol': ['Volume', 0.5]}, out[-1]
+assert 'left alone' in host.say_lbl.cget('text')
+assert host.on_undo_key() is True  # still the friend's edit on top: never let Ableton undo it
+wait(lambda: 'Nothing of yours' in host.say_lbl.cget('text'), 'nothing to undo')
+host.from_ableton({'ops': [], 'set': {'t0.vol': ['Volume', 0.8]}, 'info': {}})
+assert host.on_undo_key() is False and host.my_undo == []  # mine on top: Ableton undoes it
+host.from_ableton({'ops': [], 'set': {'t0.vol': ['Volume', 0.5]}, 'info': {}})  # ...which Live reports back
+assert host.my_undo == [] and host.vals['t0.vol'] == ['Volume', 0.5]
 print('ok')

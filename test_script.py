@@ -76,10 +76,11 @@ class Track(Obj):
 class Song(Obj):
     def __init__(self):
         super().__init__(tracks=[Track('Drums'), Track('Bass')], return_tracks=[], master_track=Track('Main'),
-                         tempo=120.0, is_playing=False, current_song_time=0.0, loop=False, loop_start=0.0,
+                         tempo=120.0, is_playing=False, current_song_time=0.0, song_length=1000.0, loop=False, loop_start=0.0,
                          loop_length=8.0, last_event_time=32.0, metronome=True, record_mode=False,
                          signature_numerator=4, signature_denominator=4)
         self.view = Obj(selected_track=self.tracks[0], selected_parameter=None)
+        self.view.select_device = lambda d: None
 
     def start_playing(self):
         self.is_playing = True
@@ -319,6 +320,19 @@ kp.automation_state, kp.is_enabled = 0, False  # a macro drives it
 assert A._driven(key)
 kp.is_enabled = True
 assert not A._driven(key)
+# ...and both sides hear when someone makes a mapping (it only travels with a save), once
+notes = []
+A._send = notes.append
+kp.is_enabled = False
+for _ in range(3):
+    for fn in kp.listeners:
+        fn()
+kp.is_enabled = True
+for fn in kp.listeners:
+    fn()
+said = [m['mapped'] for m in notes if 'mapped' in m]
+assert len(said) == 2 and 'mapped to a macro or LFO' in said[0] and 'unmapped' in said[1], notes
+A._send = sent.append
 # 13. Live's automatic track numbers are not renames; real renames still apply
 t0 = B.song().tracks[0]
 t0.name = '1-Drums'
@@ -373,5 +387,16 @@ B._apply({'ops': [{'op': 'track-', 'i': 0, 'name': 'Nope'}]})
 assert [t.name for t in sb.tracks] == n0  # not there: nothing deleted
 B._apply({'ops': [{'op': 'track-', 'i': 0, 'name': n0[1]}]})
 assert [t.name for t in sb.tracks] == [n0[0]] + n0[2:], [t.name for t in sb.tracks]
+# 16. the friend's edits never move my selection (Live selects new tracks; plugin loads select their track)
+sb = B.song()
+mine = sb.tracks[0]
+sb.view.selected_track = mine
+real_create = sb.create_midi_track
+sb.create_midi_track = lambda i: (real_create(i), setattr(sb.view, 'selected_track', sb.tracks[i]))
+B._apply({'ops': [{'op': 'track+', 'i': 1, 'midi': True}]})
+assert sb.view.selected_track is mine, sb.view.selected_track
+# 17. a playhead click past the end of my arrangement lands at my end (Live refuses past it)
+B._reg['s.pos'][1](5000.0)
+assert B.song().current_song_time == 1000.0, B.song().current_song_time
 print(song_shape(B.song()))
 print('ok')
