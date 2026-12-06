@@ -106,6 +106,29 @@ open(os.path.join(joiner.projdir, 'f'), 'w').close()  # a file where the folder 
 joiner.receive_chunk({'rel': 'f/x', 'i': 0, 'n': 2, 'data': b'x'}, time.time())
 assert len(opened) == 2, 'project held back by an unwritable file'
 opened.pop()
+# Friends: presence keeps the newest post per friend, drops anything that isn't a plain tunnel code.
+msgs = [{'event': 'open'}, {'event': 'message', 'topic': 'amp-aaaaaaaaaaaa', 'message': json.dumps({'code': 'a-b-c', 'set': 'Song'})},
+        {'event': 'message', 'topic': 'amp-bbbbbbbbbbbb', 'message': json.dumps({'code': 'ws://evil.example/s'})},
+        {'event': 'message', 'topic': 'amp-cccccccccccc', 'message': json.dumps({'code': 'x-y'})},
+        {'event': 'message', 'topic': 'amp-cccccccccccc', 'message': json.dumps({'code': None})},
+        {'event': 'message', 'topic': 'amp-dddddddddddd', 'message': 'not json'}]
+pres = app.parse_presence('\n'.join(json.dumps(m) for m in msgs))
+assert pres['aaaaaaaaaaaa']['code'] == 'a-b-c' and pres['aaaaaaaaaaaa']['set'] == 'Song', pres
+assert pres['bbbbbbbbbbbb']['code'] is None and pres['cccccccccccc']['code'] is None, pres
+assert 'dddddddddddd' not in pres
+fr = app.App(root)
+fr.friend_e.insert(0, 'AAAA-aaaa-AAAA')
+fr.add_friend()
+assert 'aaaaaaaaaaaa' in fr.cfg['friends'] and 'aaaaaaaaaaaa' in fr.friend_w
+fr.presence = pres
+fr.show_friends()
+assert fr.friend_w['aaaaaaaaaaaa']['live'] and fr.friend_w['aaaaaaaaaaaa']['join'].winfo_manager()
+fr.presence = {}
+fr.show_friends()
+assert not fr.friend_w['aaaaaaaaaaaa']['live'] and not fr.friend_w['aaaaaaaaaaaa']['join'].winfo_manager()
+fr.remove_friend('aaaaaaaaaaaa')
+assert 'aaaaaaaaaaaa' not in fr.cfg['friends']
+
 # The Ableton script that ships with the app is the version the app waits for.
 assert 'VERSION = %d ' % app.SCRIPT_VERSION in open(os.path.join(
     app.HERE, 'remote_script', 'AbletonMultiplayer', '__init__.py'), encoding='utf-8').read()

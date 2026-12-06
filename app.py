@@ -14,6 +14,7 @@ import os
 import platform
 import queue
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -42,7 +43,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 15  # must match VERSION in the Remote Script
-APP_VERSION = 29    # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 30    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -59,6 +60,8 @@ KEY = '#010203'                   # transparent colour for cursor windows
 CW, CH, TIPX, TIPY = 560, 230, 150, 70  # cursor window size and where the arrow tip sits in it
 SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 RELEASE = 'https://github.com/maxvolkan/ableton-multiplayer/releases/download/latest/'
+NTFY = 'https://ntfy.sh/'  # friends' lobby: free public pub/sub; each app posts to 'amp-<its random friend code>'
+CODE_RE = r'^[a-z0-9]+(?:-[a-z0-9]+)+$'
 ARROW = [0, 0, 0, 18, 4.6, 13.8, 7.8, 20.6, 10.6, 19.4, 7.6, 12.8, 13.4, 12.8]
 
 try:
@@ -167,6 +170,34 @@ def safe_rel(rel):
 
 
 TRANSPORT = ('s.play', 's.pos', 's.loop', 's.lstart', 's.llen')
+
+
+def pretty_id(fid):
+    return '-'.join(fid[i:i + 4] for i in range(0, len(fid), 4)).upper()
+
+
+def parse_presence(text):
+    """ntfy poll lines -> {friend id: newest {'code', 'set', 'name'}}. Anyone who knows a friend code can post to
+    its topic, so keep only well-formed tunnel codes (never a ws:// address pointing somewhere else)."""
+    out = {}
+    for line in text.splitlines():
+        try:
+            ev = json.loads(line)
+            p = json.loads(ev['message']) if ev.get('event') == 'message' else None
+            if not (isinstance(p, dict) and ev['topic'].startswith('amp-')):
+                continue
+            code = p.get('code')
+            out[ev['topic'][4:]] = {'code': code if isinstance(code, str) and re.match(CODE_RE, code) else None,
+                                    'set': str(p.get('set') or '')[:60], 'name': str(p.get('name') or '')[:30]}
+        except (ValueError, KeyError, TypeError):
+            pass
+    return out
+
+
+def mix(a, b, t):
+    """Colour between hex a and b."""
+    ca, cb = [int(a[i:i + 2], 16) for i in (1, 3, 5)], [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return '#%02x%02x%02x' % tuple(round(x + (y - x) * t) for x, y in zip(ca, cb))
 
 
 def walk(obj, fn):
@@ -330,6 +361,9 @@ class App:
         self.pending_save = None         # friend's save, waiting for LOAD
         self.bounce_vars = []
         self.play_sync = tk.BooleanVar(value=bool(self.cfg.get('play_sync', False)))
+        self.presence = {}               # friend id -> {'code', 'set', 'name'} while they share a set
+        self.friend_w = {}               # friend id -> that row's widgets
+        self.tweens = {}                 # animation key -> its current run (a newer one cancels the older)
         self._ui()
         if sys.platform == 'darwin':  # give run_mac.command the app icon in Finder (redone each start; git drops it)
             try:
@@ -351,6 +385,7 @@ class App:
             self._bg(self.self_update)
         if not os.environ.get('AMP_LOCAL'):
             self._bg(self.undo_keys)
+            self._bg(self.friends_loop)
         self.root.protocol('WM_DELETE_WINDOW', self.quit)
         root.after(16, self.tick)
         root.after(4000, self.check_sync)
@@ -542,7 +577,7 @@ class App:
             r.iconphoto(True, tk.PhotoImage(file=os.path.join(HERE, 'icon.png')))
         except tk.TclError:
             pass
-        r.geometry('640x600')
+        r.geometry('640x720')
         r.minsize(520, 460)
         r.configure(bg=BG)
         if WIN:
@@ -587,6 +622,31 @@ class App:
         tk.Label(bottom, text=' ', bg=BG).pack(side='left')
         self.btn(bottom, 'JOIN', self.start_join).pack(side='left')
 
+        fb = tk.Frame(self.start_box, bg=BG)
+        fb.pack(fill='x', pady=(22, 0))
+        head = tk.Frame(fb, bg=BG)
+        head.pack(fill='x')
+        tk.Label(head, text='FRIENDS', font=(MONO, 8, 'bold'), fg=DIM, bg=BG).pack(side='left')
+        tk.Label(head, text='   YOUR CODE ', font=(MONO, 8), fg=DIM, bg=BG).pack(side='left')
+        self.id_lbl = tk.Label(head, text=pretty_id(self.my_id()), font=(MONO, 9, 'bold'), fg=ACC, bg=BG,
+                               cursor='hand2')
+        self.id_lbl.pack(side='left')
+        self.id_lbl.bind('<Button-1>', lambda e: self.copy_id())
+        self.btn(head, 'ADD', self.add_friend).pack(side='right')
+        self.friend_e = self.entry(head, 16)
+        self.friend_e.pack(side='right', ipady=2, padx=(0, 6))
+        self.friend_e.bind('<Return>', lambda e: self.add_friend())
+        tk.Label(head, text="FRIEND'S CODE", font=(MONO, 8), fg=DIM, bg=BG).pack(side='right', padx=(0, 6))
+        tk.Frame(fb, height=1, bg=LINE).pack(fill='x', pady=(8, 2))
+        self.friend_list = tk.Frame(fb, bg=BG)
+        self.friend_list.pack(fill='x')
+        self.friend_none = tk.Label(fb, font=(MONO, 9), fg=DIM, bg=BG, anchor='w', justify='left',
+                                    text="Swap codes with a friend and add theirs. Whenever they share a set, "
+                                         "it lights up here: one click and you're in.", wraplength=560)
+        for fid in self.cfg.get('friends', {}):
+            self.friend_row(fid)
+        self.show_friends()
+
         self.say_lbl = tk.Label(f, text='Share the set you have open, or paste a code and join.', font=(MONO, 11), fg=FG, bg=BG, wraplength=580, justify='left', anchor='w')
         self.say_lbl.pack(fill='x', pady=(14, 0))
         self.code_row = tk.Frame(f, bg=BG)
@@ -621,10 +681,46 @@ class App:
 
     def btn(self, parent, text, cmd):
         b = tk.Label(parent, text=text, bg=FG, fg=BG, font=(MONO, 9, 'bold'), padx=12, pady=5, cursor='hand2')
-        b.bind('<Button-1>', lambda e: cmd())
-        b.bind('<Enter>', lambda e: b.config(bg=ACC))
-        b.bind('<Leave>', lambda e: b.config(bg=FG))
+        b.bind('<Button-1>', lambda e: (self.press(b), cmd()))
+        b.bind('<Enter>', lambda e: self.fade(b, 'bg', ACC, 140))
+        b.bind('<Leave>', lambda e: self.fade(b, 'bg', FG, 260))
         return b
+
+    # ---------- animation: ease-out tweens on the tk clock ----------
+    def tween(self, ms, step, done=None, key=None):
+        """Call step(eased 0..1) every frame for ms milliseconds. A newer tween with the same key cancels this one."""
+        run, t0 = object(), time.time()
+        self.tweens[key] = run
+
+        def f():
+            if self.tweens.get(key) is not run:
+                return
+            t = min(1.0, (time.time() - t0) * 1000 / ms)
+            try:
+                step(1 - (1 - t) ** 3)  # ease-out cubic: fast start, soft landing
+            except tk.TclError:
+                return  # widget gone
+            if t < 1:
+                self.root.after(15, f)
+            else:
+                self.tweens.pop(key, None)
+                if done:
+                    done()
+        f()
+
+    def fade(self, w, opt, to, ms=200):
+        start = w.cget(opt)
+        if not start.startswith('#'):
+            start = FG
+        self.tween(ms, lambda t: w.config(**{opt: mix(start, to, t)}), key=(str(w), opt))
+
+    def press(self, b):
+        self.tween(220, lambda t: b.config(bg=mix(BG, ACC, 0.35 + 0.65 * t)), key=(str(b), 'bg'))
+
+    def slide(self, w, h0, h1, ms=280, done=None):
+        """Grow/shrink a frame's height (its children stay put; the frame clips them)."""
+        w.pack_propagate(False)
+        self.tween(ms, lambda t: w.config(height=max(1, round(h0 + (h1 - h0) * t))), done, key=(str(w), 'h'))
 
     def entry(self, parent, width):
         return tk.Entry(parent, width=width, bg=FG, fg=BG, relief='flat', font=(MONO, 10, 'bold'),
@@ -641,8 +737,13 @@ class App:
         self.ui(self.add_feed, '', None, msg)
 
     def say(self, msg):
-        self.ui(self.say_lbl.config, text=msg)
+        self.ui(self._say, msg)
         self.log(msg)
+
+    def _say(self, msg):
+        if self.say_lbl.cget('text') != msg:
+            self.say_lbl.config(text=msg, fg=BG)
+            self.fade(self.say_lbl, 'fg', FG, 320)
 
     def add_feed(self, who, key, text):
         """New row at the top; repeated changes to the same knob within 4s update one row instead of spamming."""
@@ -727,6 +828,11 @@ class App:
         self.log('Code copied. Paste it to your friend.')
 
     def quit(self):
+        if self.role == 'host' and self.code:
+            try:
+                self.announce(False)  # friends see us go offline now, not in 2 minutes
+            except Exception:
+                pass
         if self.tunnel:  # (also killed at exit below, in case the window dies some other way)
             self.tunnel.terminate()
         self.root.destroy()
@@ -735,8 +841,139 @@ class App:
         self.me = self.name_e.get().strip() or 'me'
         self.cfg['name'] = self.me
         json.dump(self.cfg, open(CFG, 'w'))
-        self.start_box.pack_forget()
+        self.slide(self.start_box, self.start_box.winfo_height(), 1, 320, self.start_box.pack_forget)
         self.sync_row.pack(fill='x', pady=(12, 0), after=self.say_lbl)
+
+    # ---------- friends: see when they share a set, join with one click ----------
+    def save_cfg(self):
+        with open(CFG, 'w') as fh:
+            json.dump(self.cfg, fh)
+
+    def my_id(self):
+        if not self.cfg.get('id'):
+            self.cfg['id'] = secrets.token_hex(6)  # unguessable: it's the only key to your lobby
+            self.save_cfg()
+        return self.cfg['id']
+
+    def copy_id(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(pretty_id(self.my_id()))
+        self.id_lbl.config(text='COPIED', fg=FG)
+        self.root.after(900, lambda: (self.id_lbl.config(text=pretty_id(self.my_id()), fg=BG),
+                                      self.fade(self.id_lbl, 'fg', ACC, 300)))
+
+    def add_friend(self):
+        fid = re.sub(r'[^0-9a-f]', '', self.friend_e.get().lower())
+        if len(fid) != 12:
+            return self.say("A friend code looks like %s (theirs is at the top of their FRIENDS list)."
+                            % pretty_id(self.my_id()))
+        if fid == self.my_id():
+            return self.say("That's your own code. Send it to your friend and add theirs.")
+        self.friend_e.delete(0, 'end')
+        if fid in self.cfg.setdefault('friends', {}):
+            return self.say('Already in your friends list.')
+        self.cfg['friends'][fid] = {'name': ''}
+        self.save_cfg()
+        self.friend_row(fid, grow=True)
+        self.show_friends()
+        self.say('Added. When they share a set, it shows up in your list.')
+
+    def remove_friend(self, fid):
+        self.cfg.get('friends', {}).pop(fid, None)
+        self.save_cfg()
+        w = self.friend_w.pop(fid, None)
+        if w:
+            self.slide(w['row'], w['row'].winfo_height(), 1, 220, lambda: (w['row'].destroy(), self.show_friends()))
+
+    def friend_row(self, fid, grow=False):
+        row = tk.Frame(self.friend_list, bg=BG, height=1 if grow else 36)
+        row.pack_propagate(False)
+        row.pack(fill='x')
+        dot = tk.Canvas(row, width=10, height=10, bg=BG, highlightthickness=0)
+        dot.pack(side='left', padx=(2, 10))
+        oval = dot.create_oval(1, 1, 9, 9, fill=LINE, outline='')
+        name = tk.Label(row, font=(MONO, 10, 'bold'), fg=FG, bg=BG)
+        name.pack(side='left')
+        status = tk.Label(row, font=(MONO, 9), fg=DIM, bg=BG)
+        status.pack(side='left', padx=10)
+        x = tk.Label(row, text='×', font=(MONO, 12), fg=LINE, bg=BG, cursor='hand2')
+        x.pack(side='right', padx=(8, 0))
+        x.bind('<Button-1>', lambda e: self.remove_friend(fid))
+        x.bind('<Enter>', lambda e: self.fade(x, 'fg', FG, 120))
+        x.bind('<Leave>', lambda e: self.fade(x, 'fg', LINE, 250))
+        join = self.btn(row, 'JOIN', lambda: self.join_friend(fid))
+        self.friend_w[fid] = {'row': row, 'dot': dot, 'oval': oval, 'name': name, 'status': status,
+                              'join': join, 'live': None}
+        if grow:
+            self.slide(row, 1, 36, 320)
+
+    def show_friends(self):
+        """Refresh every row from the latest presence; a friend going live fades in."""
+        self.friend_none.pack_forget() if self.friend_w else self.friend_none.pack(fill='x', pady=(6, 0))
+        for fid, w in self.friend_w.items():
+            p = self.presence.get(fid) or {}
+            live = bool(p.get('code'))
+            saved = self.cfg.get('friends', {}).get(fid, {})
+            if p.get('name') and saved.get('name') != p['name']:  # they renamed themselves (or we just met)
+                saved['name'] = p['name']
+                self.save_cfg()
+            w['name'].config(text=saved.get('name') or pretty_id(fid))
+            if live == w['live'] and (not live or w['status'].cget('text') == 'sharing  %s' % p['set']):
+                continue
+            w['live'] = live
+            if live:
+                w['status'].config(text='sharing  %s' % p['set'], fg=BG)
+                self.fade(w['status'], 'fg', ACC, 500)
+                w['join'].pack(side='right')
+            else:
+                w['status'].config(text='offline', fg=DIM)
+                w['join'].pack_forget()
+                w['dot'].itemconfig(w['oval'], fill=LINE)
+
+    def pulse(self, now):
+        """Live friends' dots breathe."""
+        glow = mix('#4d4500', ACC, 0.5 + 0.5 * math.sin(now * 3.2))
+        for w in self.friend_w.values():
+            if w['live']:
+                w['dot'].itemconfig(w['oval'], fill=glow)
+
+    def join_friend(self, fid):
+        p = self.presence.get(fid)
+        if not (p and p.get('code')):
+            return self.say("They aren't sharing right now.")
+        self.code_e.delete(0, 'end')
+        self.code_e.insert(0, p['code'])
+        self.start_join()
+
+    def friends_loop(self):
+        """While on the start screen: who of my friends is sharing a set? (One small request every 8 s.)"""
+        while self.role is None:
+            ids = list(self.cfg.get('friends', {}))
+            if ids:
+                try:
+                    url = NTFY + ','.join('amp-' + i for i in ids) + '/json?poll=1&since=100s'
+                    with urllib.request.urlopen(url, timeout=10, context=SSL_CTX) as r:
+                        self.presence = parse_presence(r.read().decode('utf-8', 'replace'))
+                    self.ui(self.show_friends)
+                except Exception:
+                    pass  # offline: keep what we had
+            time.sleep(8)
+
+    def announce(self, live=True):
+        body = json.dumps({'code': self.code if live else None, 'name': self.me,
+                           'set': os.path.splitext(os.path.basename(self.als or ''))[0]})
+        req = urllib.request.Request(NTFY + 'amp-' + self.my_id(), data=body.encode())
+        urllib.request.urlopen(req, timeout=4, context=SSL_CTX).close()
+
+    def announce_loop(self):
+        if os.environ.get('AMP_LOCAL'):
+            return
+        while self.tunnel and self.tunnel.poll() is None:
+            try:
+                self.announce()
+            except Exception:
+                pass
+            time.sleep(30)  # friends' lists count anything from the last 100 s as live
 
     # ---------- host ----------
     def start_host(self):
@@ -802,7 +1039,8 @@ class App:
         self.code = code
         self.ui(self.code_lbl.config, text=code)
         self.ui(self.code_row.pack, fill='x', pady=(6, 0), after=self.say_lbl)
-        self.say('Send this code to your friend. They paste it and press Join.')
+        self.say('Send this code to your friend, or they click JOIN next to your name in their friends list.')
+        self._bg(self.announce_loop)
         self.ws_loop('ws://127.0.0.1:%d/s' % RELAY_PORT)
 
     def open_tunnel(self):
@@ -1695,6 +1933,8 @@ class App:
                 self.report(e)
         now = time.time()
         dt, self.frame_t = min(now - self.frame_t, 0.1), now
+        if self.role is None:
+            self.pulse(now)
         if self.local is None:
             ab = ('○ Ableton not connected. In Ableton: Settings › Link, Tempo & MIDI › Control Surface › '
                   'AbletonMultiplayer', DIM)
