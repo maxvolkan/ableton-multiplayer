@@ -13,7 +13,7 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 14  # app tells the user to restart Ableton when this doesn't match
+VERSION = 15  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 NOT_HERE = ' (not installed)'  # placeholder rack standing in for a friend's plugin we don't have

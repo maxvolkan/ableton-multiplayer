@@ -13,7 +13,8 @@ os.environ['AMP_LOCAL'] = '1'
 import app  # noqa: E402
 import layout  # noqa: E402
 
-for bad in ('../x', 'a/../../x', 'C:/x', '/etc/passwd', '\\\\srv\\x'):
+assert app.safe_rel('C:/x') == os.path.join('C_', 'x')  # a drive name becomes a plain folder inside the project
+for bad in ('../x', 'a/../../x', '/etc/passwd', '\\\\srv\\x'):
     try:
         app.safe_rel(bad)
         raise SystemExit('safe_rel let %r through' % bad)
@@ -94,6 +95,20 @@ assert open(os.path.join(joiner.projdir, 'Samples', 'Processed', 'Freeze', 'f.wa
 assert os.path.isfile(os.path.join(joiner.projdir, 'Ableton Project Info', 'Project8_1.cfg'))
 assert not os.path.exists(os.path.join(joiner.projdir, 'Backup')), os.listdir(joiner.projdir)
 assert not os.path.exists(os.path.join(joiner.projdir, '.DS_Store'))
+
+# Mac-only names (a "?" in a sample name) land under a Windows-safe name; a file this computer can't write at
+# all is skipped instead of keeping the project from opening.
+assert app.safe_rel('Samples/a?b:c.wav') == os.path.join('Samples', 'a_b_c.wav')
+joiner.receive_chunk({'rel': 'Samples/what?.wav', 'i': 0, 'n': 1, 'data': b'q'}, time.time())
+assert open(os.path.join(joiner.projdir, 'Samples', 'what_.wav'), 'rb').read() == b'q'
+joiner.got_project, joiner.pending_proj = False, {'als': 'Song.als', 'map': {}, 'files': ['Song.als', 'f/x']}
+open(os.path.join(joiner.projdir, 'f'), 'w').close()  # a file where the folder 'f' should be: can't write f/x
+joiner.receive_chunk({'rel': 'f/x', 'i': 0, 'n': 2, 'data': b'x'}, time.time())
+assert len(opened) == 2, 'project held back by an unwritable file'
+opened.pop()
+# The Ableton script that ships with the app is the version the app waits for.
+assert 'VERSION = %d ' % app.SCRIPT_VERSION in open(os.path.join(
+    app.HERE, 'remote_script', 'AbletonMultiplayer', '__init__.py'), encoding='utf-8').read()
 
 # Joiner's Ableton "reloads" (we fake it with a socket pair); host's Ableton sends a clip using an outside sample.
 a, b = socket.socketpair()

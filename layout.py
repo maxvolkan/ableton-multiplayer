@@ -259,6 +259,22 @@ elif sys.platform == 'darwin':
                 devs.append([n, r])
         return _finish(_rect(win), panes, panes.get('Arrangement'), tl and _rect(tl), items, hr or None, devs, beat)
 
+    def live_window():
+        """(path of the open set or None, window title or None), from Live's main window."""
+        import Quartz
+        from urllib.parse import unquote, urlparse
+        if not trusted():
+            return None, None
+        wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID)
+        for pid in {w['kCGWindowOwnerPID'] for w in wins if w.get('kCGWindowOwnerName') == 'Live'}:
+            app = AXUIElementCreateApplication(pid)
+            win = _attr(app, 'AXMainWindow') or _attr(app, 'AXFocusedWindow')
+            if win is not None:
+                doc = _attr(win, 'AXDocument')
+                path = unquote(urlparse(str(doc)).path) if doc else None
+                return path, _attr(win, 'AXTitle')
+        return None, None
+
 else:
     def read(_):
         return None

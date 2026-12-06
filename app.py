@@ -42,7 +42,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 15  # must match VERSION in the Remote Script
-APP_VERSION = 28    # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 29    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -159,8 +159,10 @@ def find_open_set(name):
 def safe_rel(rel):
     """Turn a path from the friend into a local relative path, refusing anything that escapes the project."""
     parts = rel.replace('\\', '/').split('/')
-    if rel.startswith(('/', '\\')) or any(p in ('', '.', '..') or ':' in p for p in parts):
+    if rel.startswith(('/', '\\')) or any(p in ('', '.', '..') for p in parts):
         raise ValueError('refusing path %r' % rel)
+    # Mac names can hold characters Windows refuses ("Invalid argument"): swap them, the same way on both sides
+    parts = [re.sub(r'[\x00-\x1f<>:"|?*]', '_', p).rstrip(' .') or '_' for p in parts]
     return os.path.join(*parts)
 
 
@@ -739,12 +741,19 @@ class App:
     # ---------- host ----------
     def start_host(self):
         hwnd, title = ableton_window()
+        doc = None
+        if not WIN and layout and hasattr(layout, 'live_window'):
+            try:
+                doc, title = layout.live_window()  # the Mac tells us the open set's file outright
+            except Exception:
+                pass
         name = set_name(title) if title else None
         if WIN and not title:
             return self.say('Open Ableton with the set you want to share, then press the button again.')
         if name and name.lower().startswith('untitled'):
             return self.say('Save your set first (File > Save Live Set As...), then press the button again.')
-        als = find_open_set(name) or filedialog.askopenfilename(
+        doc = doc if doc and doc.endswith('.als') and os.path.isfile(doc) else None
+        als = doc or find_open_set(name) or filedialog.askopenfilename(
             title='Which set are you sharing?', filetypes=[('Ableton set', '*.als')])
         if not als:
             return
@@ -1008,24 +1017,31 @@ class App:
         if not self.projdir:
             return  # a sample sent before we have the project: the project download brings it
         path = self.alias.get(rel) or os.path.join(self.projdir, safe_rel(rel))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
         data = m['data'] if isinstance(m['data'], bytes) else base64.b64decode(m['data'])
+        self.recv_done += len(data)
         if m['i'] == 0:
             self.chunks[rel] = set()
         got = self.chunks.setdefault(rel, set())
         try:
-            with open(path, 'r+b' if os.path.exists(path) and m['i'] else 'wb') as fh:
-                fh.seek(m['i'] * CHUNK)  # at its own offset, so a gap from a dropped connection can't shift data
-                fh.write(data)
-        except PermissionError:  # Ableton has the old file open: save the new one next to it
-            if m['i']:
-                return self.log('Could not update %s (Ableton is using it).' % rel)
-            base, ext = os.path.splitext(path)
-            path = self.alias[rel] = '%s %s%s' % (base, time.strftime('%Y%m%d-%H%M%S'), ext)
-            with open(path, 'wb') as fh:
-                fh.write(data)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                with open(path, 'r+b' if os.path.exists(path) and m['i'] else 'wb') as fh:
+                    fh.seek(m['i'] * CHUNK)  # at its own offset, so a gap from a dropped connection can't shift data
+                    fh.write(data)
+            except PermissionError:  # Ableton has the old file open: save the new one next to it
+                if m['i']:
+                    return self.log('Could not update %s (Ableton is using it).' % rel)
+                base, ext = os.path.splitext(path)
+                path = self.alias[rel] = '%s %s%s' % (base, time.strftime('%Y%m%d-%H%M%S'), ext)
+                with open(path, 'wb') as fh:
+                    fh.write(data)
+        except OSError as e:  # one file this computer can't write must not keep the whole project from opening
+            if rel not in self.done_files:
+                self.log('Skipped %s (%s).' % (rel, e.strerror or e))
+                self.done_files.add(rel)
+                self.check_proj()
+            return
         got.add(m['i'])
-        self.recv_done += len(data)
         if self.recv_total and now - self.recv_shown > 0.5:
             self.recv_shown = now
             mb, total = self.recv_done / 1e6, max(self.recv_total, self.recv_done) / 1e6
@@ -1116,7 +1132,7 @@ class App:
                 dirs[:] = [x for x in dirs if x not in ('Backup', '_saves') and not x.startswith('.')]
                 for n in names:
                     p = os.path.normpath(os.path.join(d, n))
-                    if not n.startswith('.') and p not in files:
+                    if not (n.startswith('.') or n in ('Icon\r', 'desktop.ini', 'Thumbs.db')) and p not in files:
                         files[p] = self.rel_for(p)
         self.have_evt.clear()  # ask what they already have from an earlier session, so only what's new is sent
         self.send({'t': 'offer', 'name': os.path.basename(self.projdir),
