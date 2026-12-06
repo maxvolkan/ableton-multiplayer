@@ -42,7 +42,7 @@ WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
 SCRIPT_VERSION = 15  # must match VERSION in the Remote Script
-APP_VERSION = 27    # bump on every push; shown in the app so both sides can tell they're current
+APP_VERSION = 28    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -299,7 +299,8 @@ class App:
         self.peer_files = set()          # host: files the friend already has (they tell us)
         self.have_evt = threading.Event()  # host: friend answered which offered files they already have
         self.vals = {}                   # key -> last value either of us set (wire form), for undo
-        self.key_t = {}                  # key -> when the friend last changed it
+        self.key_t = {}                  # key -> edit number of the friend's last change to it
+        self.seq = 0                     # counts edits (both of us): orders them where clock ticks can't
         self.last_author = None          # 'me' / 'friend': whose edit is on top of Ableton's (shared) undo list
         self.my_undo = []                # my edits, oldest first: {'t', 'old': {key: value}, 'what': [..], 'ops': bool}
         self.undo_quiet = 0              # until then, changes are Ableton undoing mine: not new edits
@@ -370,7 +371,8 @@ class App:
         if not (last and self.last_author == 'me' and now - last['t'] < 1.5):  # a knob drag is one edit
             last = {'t': now, 'old': {}, 'what': [], 'ops': False}
             self.my_undo = self.my_undo[-199:] + [last]
-        last['t'] = now
+        self.seq += 1
+        last['t'], last['n'] = now, self.seq
         last['ops'] = last['ops'] or bool(m.get('ops'))
         for k in keys:
             if k not in last['old'] and k in self.vals:
@@ -383,8 +385,8 @@ class App:
         keys = self.edits(m['set'])
         self.vals.update({k: m['set'][k] for k in keys})
         if not m.get('full') and (keys or m.get('ops')):
-            now = time.time()
-            self.key_t.update({k: now for k in keys})
+            self.seq += 1
+            self.key_t.update({k: self.seq for k in keys})
             self.last_author = 'friend'
 
     def on_undo_key(self):
@@ -404,7 +406,7 @@ class App:
         if not self.my_undo:
             return self.say("Nothing of yours to undo. (Ctrl+Z never undoes your friend's edits.)")
         e = self.my_undo.pop()
-        back = {k: v for k, v in e['old'].items() if self.key_t.get(k, 0) <= e['t']}
+        back = {k: v for k, v in e['old'].items() if self.key_t.get(k, 0) < e['n']}
         kept = len(e['old']) - len(back)
         if back:
             self.to_local({'ops': [], 'set': walk(back, self.path_in)})
